@@ -118,6 +118,8 @@ func (r Report) Write(w io.Writer) {
 			fmt.Fprintf(w, "    Antigravity conversation %s (inbox %s)\n", a.Session, paths.Inbox(name))
 		case RuntimeGeminiApp:
 			fmt.Fprintf(w, "    Gemini App conversation %s (inbox %s)\n", a.Session, paths.Inbox(name))
+		case RuntimeDeepSeekHarness:
+			fmt.Fprintf(w, "    DeepSeek Harness CDP %s\n", cfg.Runtimes.DeepSeekHarness.CDPEndpoint)
 		case RuntimeAgentManager:
 			fmt.Fprintf(w, "    agent-manager agent %s via %s\n", a.Session, cfg.AgentManagerScript(a))
 		}
