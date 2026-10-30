@@ -228,9 +228,9 @@ type GeminiAppRuntime struct {
 	DeliveryTimeoutSeconds int    `yaml:"deliveryTimeoutSeconds,omitempty"`
 }
 
-// DeepSeekHarnessRuntime delivers to the active DeepSeek Harness Desktop
-// composer through its locally exposed Chromium DevTools endpoint. The app
-// must be launched with a loopback remote-debugging port; FractalBot never
+// DeepSeekHarnessRuntime delivers to an explicitly configured DeepSeek Harness
+// Desktop session through its locally exposed Chromium DevTools endpoint. The
+// app must be launched with a loopback remote-debugging port; FractalBot never
 // enables remote debugging itself.
 type DeepSeekHarnessRuntime struct {
 	// CDPEndpoint is the local Chromium DevTools endpoint, for example
