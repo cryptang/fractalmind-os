@@ -290,8 +290,8 @@ type Job struct {
 	Backoff map[string]string `yaml:"backoff,omitempty"`
 	// ResetOnInbound restores Cron when this job's agent receives a message.
 	ResetOnInbound bool `yaml:"resetOnInbound,omitempty"`
-	// Mode heartbeatRun runs agent-manager's own heartbeat lifecycle and
-	// waits for its outcome. agentManager agents only.
+	// Mode heartbeatRun waits for the runtime's terminal heartbeat outcome.
+	// It is supported by agentManager and bridge-backed deepseekHarness agents.
 	Mode           string `yaml:"mode,omitempty"`
 	TimeoutSeconds int    `yaml:"timeoutSeconds,omitempty"`
 }

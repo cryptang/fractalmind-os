@@ -74,16 +74,17 @@ func (d DeepSeekHarness) Deliver(ctx context.Context, target Target, req Request
 		if err == nil {
 			// A bridge acknowledgement means only that DSH accepted the prompt.
 			// Unlike a durable local queue it can still end in an immediate failed
-			// turn, which must reach the router so the original sender is told to
-			// resend. Keep the short delivery timeout for acceptance; completion
-			// has its own long, configurable bound for both Assign and HeartbeatRun.
-			completionCtx, completionCancel := context.WithTimeout(ctx, d.completionTimeout())
-			defer completionCancel()
-			accepted, err = d.bridgeWaitForCompletion(completionCtx, req.Envelope.ID)
-			if err != nil {
-				return Result{Status: Failed, EnvelopeID: req.Envelope.ID, Location: bridgeLocation(req.Envelope.ID, accepted.Delivery.Turn), Err: err}
+			// turn. A scheduled heartbeat needs that outcome synchronously, while
+			// an inbound Assign returns after acceptance and lets FractalBot watch
+			// it in the background so one long turn cannot block its gateway.
+			if req.Mode == HeartbeatRun {
+				return d.WaitForCompletion(ctx, target, req)
 			}
-			return Result{Status: Completed, EnvelopeID: req.Envelope.ID, Location: bridgeLocation(req.Envelope.ID, accepted.Delivery.Turn)}
+			status := Delivered
+			if accepted.Queued {
+				status = Queued
+			}
+			return Result{Status: status, EnvelopeID: req.Envelope.ID, Location: bridgeLocation(req.Envelope.ID, accepted.Delivery.Turn), CompletionPending: true}
 		}
 		var unavailable *bridgeUnavailableError
 		if !errors.As(err, &unavailable) || strings.TrimSpace(d.CDPEndpoint) == "" {
@@ -94,6 +95,22 @@ func (d DeepSeekHarness) Deliver(ctx context.Context, target Target, req Request
 		return failed(req, errors.New("deepseekHarness CDP fallback cannot wait for completion"))
 	}
 	return d.deliverCDP(acceptCtx, target, req)
+}
+
+// WaitForCompletion observes one already accepted bridge delivery. It never
+// submits a second prompt. The completion timeout is intentionally independent
+// of the short bridge-acceptance timeout.
+func (d DeepSeekHarness) WaitForCompletion(ctx context.Context, target Target, req Request) Result {
+	if strings.TrimSpace(d.BridgeSocket) == "" {
+		return failed(req, errors.New("deepseekHarness bridge completion requires bridgeSocket"))
+	}
+	completionCtx, cancel := context.WithTimeout(ctx, d.completionTimeout())
+	defer cancel()
+	accepted, err := d.bridgeWaitForCompletion(completionCtx, req.Envelope.ID)
+	if err != nil {
+		return Result{Status: Failed, EnvelopeID: req.Envelope.ID, Location: bridgeLocation(req.Envelope.ID, accepted.Delivery.Turn), Err: err}
+	}
+	return Result{Status: Completed, EnvelopeID: req.Envelope.ID, Location: bridgeLocation(req.Envelope.ID, accepted.Delivery.Turn)}
 }
 
 func bridgeLocation(requestID string, turn *int) string {

@@ -381,8 +381,8 @@ func (c *Config) validateSchedules(ps *problems, p Platform) {
 				ps.add("%s: set exactly one of prompt and promptFile", prefix)
 			}
 		case modeHeartbeatRun:
-			if ok && agent.Runtime != RuntimeAgentManager {
-				ps.add("%s.mode: heartbeatRun needs an agentManager agent", prefix)
+			if ok && agent.Runtime != RuntimeAgentManager && agent.Runtime != RuntimeDeepSeekHarness {
+				ps.add("%s.mode: heartbeatRun needs an agentManager or deepseekHarness agent", prefix)
 			}
 			if j.Prompt != "" && j.PromptFile != "" {
 				ps.add("%s: set at most one of prompt and promptFile", prefix)

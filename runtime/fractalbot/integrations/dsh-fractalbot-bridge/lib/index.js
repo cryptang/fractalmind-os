@@ -19,6 +19,8 @@ const CLEANUP_INTERVAL_MS = 60 * 60 * 1000
 // advancing while the agent continues to emit events.
 const PERSISTENCE_STALE_MS = 5_000
 const FAST_FAILURE_MS = 5_000
+const FLUSH_RETRY_MIN_MS = 60_000
+const FLUSH_RETRY_MAX_MS = 15 * 60_000
 const instances = globalThis[Symbol.for('yubing.dsh.fractalbot-bridge.instances')]
   ?? (globalThis[Symbol.for('yubing.dsh.fractalbot-bridge.instances')] = new Map())
 
@@ -134,6 +136,10 @@ function latestSequence(inspection) {
   return undefined
 }
 
+function errorText(error) {
+  return error instanceof Error ? error.message : String(error)
+}
+
 /**
  * A host-scoped bridge. It talks only to DSH public host services: the
  * session controller handles resume, correct user-message attribution, and
@@ -160,6 +166,8 @@ export class FractalBotBridge {
     this.fastFailures = new Map()
     this.observedSequences = new Map()
     this.persistence = new Map()
+    this.liveSessions = new Map()
+    this.flushes = new Map()
     this.waiters = new Set()
   }
 
@@ -260,6 +268,7 @@ export class FractalBotBridge {
   observeSessionEvent(session, event) {
     const sessionId = session?.id
     if (!sessionId || !event || typeof event.type !== 'string') return
+    this.liveSessions.set(sessionId, session)
     if (Number.isSafeInteger(event.seq) && event.seq >= 0) {
       this.observedSequences.set(sessionId, { seq: event.seq, observedAt: this.now() })
     }
@@ -405,6 +414,48 @@ export class FractalBotBridge {
       && persistedSeq < observed.seq
       && this.now() - observed.observedAt >= PERSISTENCE_STALE_MS
     this.persistence.set(sessionId, { observedSeq: observed.seq, persistedSeq, stale })
+    if (stale) this.maybeFlush(sessionId)
+  }
+
+  maybeFlush(sessionId) {
+    const now = this.now()
+    const state = this.flushes.get(sessionId) ?? { failures: 0, nextAt: 0, running: false }
+    if (state.running || now < state.nextAt) return
+    const sessions = this.ctx.get?.('sessions') ?? this.ctx.sessions
+    const session = sessions?.get?.(sessionId) ?? this.liveSessions.get(sessionId)
+    if (typeof sessions?.flush !== 'function' || session === undefined) return
+
+    state.running = true
+    // Set the floor before dispatching work: even a fast rejection may not
+    // generate another write attempt for at least one minute.
+    state.nextAt = now + FLUSH_RETRY_MIN_MS
+    this.flushes.set(sessionId, state)
+    void Promise.resolve().then(async () => {
+      try {
+        await sessions.flush(session)
+        state.failures = 0
+        state.lastError = undefined
+        this.ctx.logger?.info?.(`FractalBot bridge flushed stale session ${sessionId}`)
+        // A successful flush is only a repair once the physical read catches
+        // up; observePersistence clears the stale flag when that is true.
+        await this.observePersistence(sessionId, this.statuses.get(sessionId) || 'idle')
+      } catch (error) {
+        state.failures += 1
+        state.lastError = errorText(error)
+        const backoff = Math.min(FLUSH_RETRY_MIN_MS * 2 ** Math.max(0, state.failures - 1), FLUSH_RETRY_MAX_MS)
+        state.nextAt = this.now() + backoff
+        this.ctx.logger?.warn?.(`FractalBot bridge flush failed for ${sessionId}: ${state.lastError}`)
+      } finally {
+        state.running = false
+        this.publish()
+      }
+    })
+  }
+
+  forgetSession(session) {
+    const sessionId = session?.id
+    if (!sessionId) return
+    this.liveSessions.delete(sessionId)
   }
 
   async health() {
@@ -423,13 +474,18 @@ export class FractalBotBridge {
     }
     for (const [sessionId, persistence] of this.persistence) {
       if (!persistence.stale) continue
+      const flush = this.flushes.get(sessionId)
       const current = sessions.find(session => session.sessionId === sessionId)
       if (current !== undefined) {
         current.persistedSeqStale = true
         current.observedSeq = persistence.observedSeq
         current.persistedSeq = persistence.persistedSeq
+        if (flush?.lastError !== undefined) current.flushError = flush.lastError
       } else {
-        sessions.push({ sessionId, persistedSeqStale: true, observedSeq: persistence.observedSeq, persistedSeq: persistence.persistedSeq })
+        sessions.push({
+          sessionId, persistedSeqStale: true, observedSeq: persistence.observedSeq, persistedSeq: persistence.persistedSeq,
+          ...(flush?.lastError === undefined ? {} : { flushError: flush.lastError }),
+        })
       }
     }
     const fastFailure = sessions.some(session => session.consecutiveFastFailures !== undefined)
@@ -599,11 +655,13 @@ function waitDuration(raw) {
 export function apply(ctx) {
   const bridge = new FractalBotBridge({ ctx, controller: ctx.get('sessionController') })
   const stopSessionEvents = ctx.on('session/event', (session, event) => bridge.observeSessionEvent(session, event))
+  const stopSessionDisposed = ctx.on('session/disposed', session => bridge.forgetSession(session))
   const stopAgentStatus = ctx.on('agent/status', ({ agent, status }) => bridge.observeAgentStatus(agent, status))
   return ctx.effect(async () => {
     await bridge.start()
     return async () => {
       stopSessionEvents?.()
+      stopSessionDisposed?.()
       stopAgentStatus?.()
       await bridge.close()
     }

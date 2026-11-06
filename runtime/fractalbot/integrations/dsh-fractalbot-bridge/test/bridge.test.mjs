@@ -34,6 +34,7 @@ function fixture() {
   return {
     ctx, controller, agents,
     setPersistence: persistence => services.set('sessionPersistence', persistence),
+    setSessions: sessions => services.set('sessions', sessions),
   }
 }
 
@@ -56,7 +57,7 @@ async function request(socketPath, method, path, body) {
 }
 
 async function bridgeFixture(t) {
-  const { ctx, controller, agents, setPersistence } = fixture()
+  const { ctx, controller, agents, setPersistence, setSessions } = fixture()
   const home = await new Promise((resolveHome, rejectHome) => {
     const prefix = join(tmpdir(), 'dsh-fractalbot-bridge-')
     import('node:fs/promises').then(({ mkdtemp }) => mkdtemp(prefix).then(resolveHome, rejectHome), rejectHome)
@@ -64,7 +65,7 @@ async function bridgeFixture(t) {
   const bridge = new FractalBotBridge({ ctx, controller, home, dshVersion: 'test' })
   await bridge.start()
   t.after(async () => { await bridge.close() })
-  return { bridge, controller, agents, setPersistence }
+  return { bridge, controller, agents, setPersistence, setSessions }
 }
 
 test('host socket is private and reports health', async t => {
@@ -179,6 +180,49 @@ test('health reports a persisted sequence that stays behind a running session', 
     type: 'turn/end', data: { turn: 62, reason: { kind: 'completed' } }, seq: 1659, time: now,
   })
   assert.equal((await request(bridge.socketPath, 'GET', '/v1/health')).body.ok, true)
+})
+
+test('a stale writer retries public session flush with EACCES backoff and clears after recovery', async t => {
+  const { bridge, agents, setPersistence, setSessions } = await bridgeFixture(t)
+  let now = Date.UTC(2026, 10, 6, 14, 0, 0)
+  bridge.now = () => now
+  const live = { id: 'session-burry' }
+  let persistedSeq = 1657
+  let writable = false
+  let flushes = 0
+  agents.set('session-burry', { id: 'session-burry', status: 'running' })
+  setPersistence({ readFrom: async sessionId => ({ meta: { id: sessionId }, events: [{ seq: persistedSeq }] }) })
+  setSessions({
+    get: sessionId => sessionId === 'session-burry' ? live : undefined,
+    async flush(session) {
+      assert.equal(session, live)
+      flushes += 1
+      if (!writable) {
+        const error = new Error('EACCES: permission denied, open /isolated/session.v4.jsonl.zstd')
+        error.code = 'EACCES'
+        throw error
+      }
+      persistedSeq = 1658
+      return true
+    },
+  })
+  bridge.observeSessionEvent(live, { type: 'turn/start', data: { turn: 62 }, seq: 1658, time: now })
+  now += 5_001
+
+  const first = await request(bridge.socketPath, 'GET', '/v1/health')
+  assert.equal(first.body.degraded, 'persisted-seq-stale')
+  await new Promise(resolve => setImmediate(resolve))
+  const failed = await request(bridge.socketPath, 'GET', '/v1/health')
+  assert.equal(flushes, 1, 'a failed flush is not retried before one minute')
+  assert.match(failed.body.sessions[0].flushError, /EACCES/)
+
+  writable = true // restored permissions
+  now += 60_000
+  await request(bridge.socketPath, 'GET', '/v1/health')
+  await new Promise(resolve => setImmediate(resolve))
+  const healed = await request(bridge.socketPath, 'GET', '/v1/health')
+  assert.equal(flushes, 2)
+  assert.equal(healed.body.ok, true, JSON.stringify(healed.body))
 })
 
 test('the bridge rejects attachments and does not replace a live socket', async t => {

@@ -125,7 +125,7 @@ the bridge reports degraded health and `/status` shows `degraded` presence.
 | Starts work in an idle session | yes | yes | yes | yes |
 | Can start a stopped agent | no | no | no | yes |
 | Can stop work at process level | no | no | no | yes |
-| Waits for terminal outcome | no | no | yes (every bridge delivery) | yes (`mode: heartbeatRun`) |
+| Waits for terminal outcome | no | no | Assign: background watcher; `heartbeatRun`: yes | yes (`mode: heartbeatRun`) |
 | Presence in `/status` | relay running | unknown | bridge health + session | agent-manager status |
 
 ## Observability

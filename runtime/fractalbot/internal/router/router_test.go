@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/agentruntime"
+	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/bus"
+	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/channels"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/configv2"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/pkg/localruntime"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/pkg/protocol"
@@ -32,6 +34,82 @@ type fakeAdapter struct {
 type recordingSink struct {
 	acks     []string
 	progress []string
+}
+
+type pendingBridgeAdapter struct {
+	mu       sync.Mutex
+	got      []delivery
+	statuses []localruntime.Status
+	started  chan struct{}
+	release  chan struct{}
+	startOne sync.Once
+}
+
+func (f *pendingBridgeAdapter) Name() string { return "deepseekHarness" }
+func (f *pendingBridgeAdapter) Capabilities() localruntime.Capabilities {
+	return localruntime.Capabilities{CompletionAware: true}
+}
+func (f *pendingBridgeAdapter) Deliver(_ context.Context, t localruntime.Target, r localruntime.Request) localruntime.Result {
+	f.mu.Lock()
+	f.got = append(f.got, delivery{t, r})
+	position := len(f.got)
+	f.mu.Unlock()
+	status := localruntime.Delivered
+	if position > 1 {
+		status = localruntime.Queued
+	}
+	f.mu.Lock()
+	f.statuses = append(f.statuses, status)
+	f.mu.Unlock()
+	return localruntime.Result{Status: status, EnvelopeID: r.Envelope.ID, CompletionPending: true}
+}
+func (f *pendingBridgeAdapter) WaitForCompletion(ctx context.Context, _ localruntime.Target, r localruntime.Request) localruntime.Result {
+	f.startOne.Do(func() { close(f.started) })
+	select {
+	case <-f.release:
+		if r.Envelope.Text == "ten-minute burry turn" {
+			return localruntime.Result{Status: localruntime.Failed, EnvelopeID: r.Envelope.ID, Err: context.DeadlineExceeded}
+		}
+		return localruntime.Result{Status: localruntime.Completed, EnvelopeID: r.Envelope.ID}
+	case <-ctx.Done():
+		return localruntime.Result{Status: localruntime.Failed, EnvelopeID: r.Envelope.ID, Err: ctx.Err()}
+	}
+}
+func (f *pendingBridgeAdapter) Presence(context.Context, localruntime.Target) localruntime.Presence {
+	return localruntime.Online
+}
+func (f *pendingBridgeAdapter) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.got)
+}
+func (f *pendingBridgeAdapter) statusAt(i int) localruntime.Status {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.statuses[i]
+}
+
+type gatewaySender struct {
+	mu    sync.Mutex
+	texts []string
+}
+
+func (s *gatewaySender) Send(_ context.Context, _ string, msg channels.OutboundMessage) (*channels.SendResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.texts = append(s.texts, msg.Text)
+	return &channels.SendResult{}, nil
+}
+
+func (s *gatewaySender) contains(fragment string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, text := range s.texts {
+		if strings.Contains(text, fragment) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *recordingSink) Ack(text string)      { s.acks = append(s.acks, text) }
@@ -103,6 +181,52 @@ agents:
 	codex := &fakeAdapter{name: "codexApp"}
 	am := &fakeAdapter{name: "agentManager", status: localruntime.Delivered, presence: localruntime.Offline}
 	return New(cfg, map[string]localruntime.Adapter{"codexApp": codex, "agentManager": am}), codex, am
+}
+
+func setupPendingBridge(t *testing.T) (*Router, *pendingBridgeAdapter, *fakeAdapter) {
+	t.Helper()
+	home := t.TempDir()
+	for _, name := range []string{"burry", "xiaoyi", "work-assistant"} {
+		if err := os.MkdirAll(filepath.Join(home, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	yaml := `version: 2
+dataDir: ` + filepath.Join(home, "data") + `
+channels:
+  telegram:
+    main:
+      botToken: secret:telegram-main
+      default: burry
+agents:
+  burry:
+    workspace: ` + filepath.Join(home, "burry") + `
+    runtime: deepseekHarness
+    session: session-12345678-1234-1234-1234-123456789abc
+    channels: [telegram.main]
+  xiaoyi:
+    workspace: ` + filepath.Join(home, "xiaoyi") + `
+    runtime: codexApp
+    session: 01a15669-badd-7c31-b094-660961b49af7
+    channels: [telegram.main]
+  work-assistant:
+    workspace: ` + filepath.Join(home, "work-assistant") + `
+    runtime: codexApp
+    session: 01a15669-badd-7c31-b094-660961b49af8
+    channels: [telegram.main]
+runtimes:
+  deepseekHarness:
+    bridgeSocket: /tmp/fractalbot-test-bridge.sock
+`
+	p := configv2.HostPlatform()
+	p.GOOS = "darwin"
+	cfg, err := configv2.Parse([]byte(yaml), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge := &pendingBridgeAdapter{started: make(chan struct{}), release: make(chan struct{})}
+	codex := &fakeAdapter{name: "codexApp"}
+	return New(cfg, map[string]localruntime.Adapter{"deepseekHarness": bridge, "codexApp": codex}), bridge, codex
 }
 
 func msg(data map[string]interface{}) *protocol.Message { return &protocol.Message{Data: data} }
@@ -220,6 +344,73 @@ func TestFailedInboundDeliveryIsReportedToSender(t *testing.T) {
 	}
 	if status := r.Status(context.Background()); status[0].LastDelivery == nil || status[0].LastDelivery.Status != string(localruntime.Failed) {
 		t.Fatalf("failed delivery was not recorded: %+v", status)
+	}
+}
+
+func TestBridgeCompletionWatcherDoesNotBlockGatewayOrLaterDeliveries(t *testing.T) {
+	r, bridge, codex := setupPendingBridge(t)
+	sender := &gatewaySender{}
+	gateway := bus.New(r, sender, 8, 8)
+	gateway.Start()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(bridge.release) }) }
+	defer func() {
+		release()
+		gateway.Close()
+		gateway.Wait()
+	}()
+
+	deliver := func(agent, id, text string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel()
+		started := time.Now()
+		_, err := gateway.HandleIncoming(ctx, msg(map[string]interface{}{
+			"channel": "telegram", "chat_id": "group-1", "text": text, "message_id": id,
+			"agent": agent, "agent_specified": true,
+		}))
+		if err != nil {
+			t.Fatalf("%s delivery blocked behind the running bridge turn: %v", agent, err)
+		}
+		if elapsed := time.Since(started); elapsed > 150*time.Millisecond {
+			t.Fatalf("%s delivery returned too slowly: %s", agent, elapsed)
+		}
+	}
+
+	// This represents a ten-minute burry turn. Its completion watcher starts,
+	// but the inbound consumer must return after DSH accepted the followup.
+	deliver("burry", "burry-long", "ten-minute burry turn")
+	select {
+	case <-bridge.started:
+	case <-time.After(time.Second):
+		t.Fatal("background completion watcher did not begin")
+	}
+
+	// The serial MessageBus consumer remains free for other agents and a
+	// second burry prompt. The latter is accepted as another followup rather
+	// than waiting for the first terminal turn.
+	deliver("xiaoyi", "xiaoyi-after-burry", "continue xiaoyi")
+	deliver("work-assistant", "work-after-burry", "continue work")
+	deliver("burry", "burry-followup", "second burry followup")
+	if got := bridge.count(); got != 2 {
+		t.Fatalf("burry bridge deliveries = %d, want first turn plus queued followup", got)
+	}
+	if got := bridge.statusAt(1); got != localruntime.Queued {
+		t.Fatalf("second burry message status = %s, want queued followup", got)
+	}
+	if got := len(codex.got); got != 2 {
+		t.Fatalf("other agents were delayed or lost: got %d deliveries", got)
+	}
+
+	release()
+	// The first terminal failure is observed after the gateway has already
+	// accepted all four messages, then it notifies the original sender.
+	deadline := time.Now().Add(time.Second)
+	for !sender.contains("could not deliver your message to burry") && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !sender.contains("could not deliver your message to burry") {
+		t.Fatal("background terminal failure notice was not sent to the original channel")
 	}
 }
 

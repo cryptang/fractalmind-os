@@ -173,7 +173,7 @@ func TestValidationProblems(t *testing.T) {
 		{"both prompts", "promptFile: tasks/radar.md", "promptFile: tasks/radar.md\n      prompt: x", "set exactly one of prompt and promptFile"},
 		{"prompt escapes", "promptFile: tasks/radar.md", "promptFile: ../secret.md", "must be a path inside the agent's workspace"},
 		{"prompt missing", "promptFile: tasks/radar.md", "promptFile: tasks/none.md", "does not exist"},
-		{"heartbeatRun runtime", "      resetOnInbound: true\n", "      resetOnInbound: true\n      mode: heartbeatRun\n", "heartbeatRun needs an agentManager agent"},
+		{"heartbeatRun runtime", "      resetOnInbound: true\n", "      resetOnInbound: true\n      mode: heartbeatRun\n", "heartbeatRun needs an agentManager or deepseekHarness agent"},
 		{"bad cron", `cron: "5 */2 * * *"`, `cron: "61 * * * *"`, "schedules.jobs.burry-btc-risk-radar.cron"},
 		{"unknown job agent", "agent: burry\n", "agent: bury\n", `"bury" is not a configured agent`},
 	}
@@ -242,6 +242,12 @@ agents:
 	cfg, err = Parse([]byte(withCompletion), f.platform)
 	if err != nil || cfg.Runtimes.DeepSeekHarness.CompletionTimeoutSeconds != 2700 {
 		t.Fatalf("completion timeout: %d %v", cfg.Runtimes.DeepSeekHarness.CompletionTimeoutSeconds, err)
+	}
+	withHeartbeat := strings.Replace(withBridge, "agent: burry\n      cron: \"5 */2 * * *\"\n      promptFile: tasks/radar.md", `agent: harness
+      cron: "5 */2 * * *"
+      mode: heartbeatRun`, 1)
+	if _, err := Parse([]byte(withHeartbeat), f.platform); err != nil {
+		t.Fatalf("deepseek heartbeatRun: %v", err)
 	}
 	missingTransport := strings.Replace(withHarness, "    cdpEndpoint: http://127.0.0.1:9224\n", "", 1)
 	if _, err := Parse([]byte(missingTransport), f.platform); err == nil || !strings.Contains(err.Error(), "bridgeSocket or cdpEndpoint") {

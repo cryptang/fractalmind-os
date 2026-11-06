@@ -32,16 +32,23 @@ writer, a failed background `persistContiguous` retains the batch and sets its
 `drainPaused` latch; later live events remain buffered until an explicit
 `session/flush` retries it. That core failure-latch behavior matches the
 incident's frozen durable sequence and continuing fast-error turns. The
-original append exception cannot be recovered from the incident log: it was
-not persisted or surfaced through the host API.
+incident capture did not persist or surface the original append exception, but
+a later public `session/flush` retries that retained batch and returns the same
+error text when the underlying condition remains.
 
 The bridge mitigation compares observed live event sequence numbers with the
 public `sessionPersistence.readFrom()` physical-log read. After five seconds
 of a running session advancing beyond that durable sequence it reports
-`persistedSeqStale`; two consecutive delivery turns failing in under five
-seconds report `turn-fast-fail`. FractalBot treats either as degraded presence,
-and waits for every bridge delivery's terminal turn so a failed delivery is
-reported to its sender.
+`persistedSeqStale`, then calls the public `sessions.flush(session)` at most
+once a minute with bounded exponential backoff. A failed flush is logged and
+its error text is included with the degraded session in `/v1/health`; that is
+the original retained append error from the writer. Once the physical sequence
+catches up, the stale degradation clears. Two consecutive delivery turns
+failing in under five seconds report `turn-fast-fail`. FractalBot acknowledges
+an accepted inbound bridge delivery immediately and watches its terminal turn
+in the background, so a long or compacting turn cannot block later messages;
+a terminal failure is still reported to its sender. Scheduled heartbeat runs
+wait synchronously for their terminal result.
 
 ## Upstream follow-up
 

@@ -107,6 +107,9 @@ type Result struct {
 	// Location is where a queued request waits: an inbox file or a thread.
 	Location string
 	Err      error
+	// CompletionPending means the runtime accepted the delivery but its
+	// terminal outcome remains available through CompletionWatcher.
+	CompletionPending bool
 }
 
 // Adapter is one runtime.
@@ -115,6 +118,14 @@ type Adapter interface {
 	Capabilities() Capabilities
 	Deliver(ctx context.Context, target Target, req Request) Result
 	Presence(ctx context.Context, target Target) Presence
+}
+
+// CompletionWatcher observes the terminal result of a delivery that an Adapter
+// already accepted with Result.CompletionPending. It must not re-submit the
+// request. Gateways use it off their inbound path so a long-running agent does
+// not prevent later messages from being acknowledged and queued.
+type CompletionWatcher interface {
+	WaitForCompletion(ctx context.Context, target Target, req Request) Result
 }
 
 // Starter is implemented by runtimes with Capabilities.Start.

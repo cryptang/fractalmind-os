@@ -161,10 +161,13 @@ session-controller API, so it can resume a non-visible session and enqueue a
 followup while the current turn is generating or compacting. Set
 `cdpEndpoint` only if you intentionally retain the old loopback-CDP fallback;
 FractalBot selects it only after the bridge socket is unavailable. Each Harness
-agent still needs its stable DSH session ID (`session-<UUID>`). A bridge-backed
-delivery waits for its terminal DSH turn (up to `completionTimeoutSeconds`), so
-an immediate failed turn is reported back to the original sender rather than
-being treated as a durable queue acceptance.
+agent still needs its stable DSH session ID (`session-<UUID>`). An inbound
+bridge-backed delivery returns as soon as DSH accepts it, then FractalBot
+watches its terminal DSH turn in the background (up to
+`completionTimeoutSeconds`). This keeps one long generation or compaction from
+blocking the gateway; a terminal failure is still reported to the original
+sender. Scheduled `mode: heartbeatRun` deliveries wait synchronously for that
+same terminal outcome.
 
 Start the relay from a Claude Desktop session's start hook:
 

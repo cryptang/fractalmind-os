@@ -63,8 +63,6 @@ func TestDeepSeekHarnessBridgeQueuesRunningTurn(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		case "/v1/sessions/session-12345678-1234-1234-1234-123456789abc":
 			_ = json.NewEncoder(w).Encode(map[string]any{"exists": true, "live": true, "status": "running"})
-		case "/v1/deliveries/bridge-test":
-			_ = json.NewEncoder(w).Encode(map[string]any{"status": "done", "turn": 10})
 		default:
 			http.NotFound(w, r)
 		}
@@ -74,7 +72,7 @@ func TestDeepSeekHarnessBridgeQueuesRunningTurn(t *testing.T) {
 	req := request("owner message during compaction")
 	req.Envelope.ID = "bridge-test"
 	result := d.Deliver(context.Background(), target, req)
-	if result.Status != Completed || result.Err != nil || deliveries.Load() != 1 {
+	if result.Status != Queued || !result.CompletionPending || result.Err != nil || deliveries.Load() != 1 {
 		t.Fatalf("delivery: %+v calls=%d", result, deliveries.Load())
 	}
 	if got := d.Presence(context.Background(), target); got != Online {
@@ -100,8 +98,6 @@ func TestDeepSeekHarnessBridgeRetriesUnavailableSocket(t *testing.T) {
 			switch {
 			case r.URL.Path == "/v1/deliver":
 				_ = json.NewEncoder(w).Encode(map[string]any{"accepted": true, "queued": false, "sessionStatus": "idle", "delivery": map[string]any{"status": "pending"}})
-			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/deliveries/"):
-				_ = json.NewEncoder(w).Encode(map[string]any{"status": "done", "turn": 4})
 			default:
 				http.NotFound(w, r)
 			}
@@ -115,7 +111,7 @@ func TestDeepSeekHarnessBridgeRetriesUnavailableSocket(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("fake bridge did not start")
 	}
-	if result.Status != Completed || result.Err != nil {
+	if result.Status != Delivered || !result.CompletionPending || result.Err != nil {
 		t.Fatalf("retry delivery: %+v", result)
 	}
 }
@@ -135,9 +131,15 @@ func TestDeepSeekHarnessBridgeAssignReportsTerminalFailure(t *testing.T) {
 		}
 	}))
 	d := DeepSeekHarness{BridgeSocket: socket, Timeout: 40 * time.Millisecond, CompletionTimeout: time.Second}
-	result := d.Deliver(context.Background(), Target{Session: "session-12345678-1234-1234-1234-123456789abc"}, request("report the failed turn"))
+	target := Target{Session: "session-12345678-1234-1234-1234-123456789abc"}
+	req := request("report the failed turn")
+	accepted := d.Deliver(context.Background(), target, req)
+	if accepted.Status != Delivered || !accepted.CompletionPending || accepted.Err != nil {
+		t.Fatalf("assign must return after bridge acceptance: %+v", accepted)
+	}
+	result := d.WaitForCompletion(context.Background(), target, req)
 	if result.Status != Failed || result.Err == nil || !strings.Contains(result.Err.Error(), "delivery failed") {
-		t.Fatalf("assign must surface a failed terminal delivery: %+v", result)
+		t.Fatalf("completion watcher must surface a failed terminal delivery: %+v", result)
 	}
 	if !strings.Contains(result.Location, "turn 62") {
 		t.Fatalf("failed delivery location: %q", result.Location)
