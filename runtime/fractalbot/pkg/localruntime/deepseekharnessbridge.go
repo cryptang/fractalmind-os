@@ -54,7 +54,8 @@ type deepSeekHarnessBridgeSession struct {
 }
 
 type deepSeekHarnessBridgeHealth struct {
-	OK bool `json:"ok"`
+	OK       bool   `json:"ok"`
+	Degraded string `json:"degraded"`
 }
 
 type deepSeekHarnessBridgeHTTPError struct {
@@ -180,6 +181,9 @@ func (d DeepSeekHarness) bridgePresence(ctx context.Context, target Target) (Pre
 		return Offline, err
 	}
 	if !health.OK {
+		if strings.TrimSpace(health.Degraded) != "" {
+			return Degraded, nil
+		}
 		return Offline, errors.New("DeepSeek Harness bridge health check was not ok")
 	}
 	var session deepSeekHarnessBridgeSession

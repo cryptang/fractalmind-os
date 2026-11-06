@@ -10,6 +10,7 @@ import { FractalBotBridge } from '../lib/index.js'
 
 function fixture() {
   const agents = new Map()
+  const services = new Map([['agents', agents]])
   const controller = {
     prompts: [],
     async inspect(sessionId) {
@@ -26,10 +27,14 @@ function fixture() {
     },
   }
   const ctx = {
+    get: name => services.get(name),
     agents: { get: id => agents.get(id) },
     logger: { info() {}, warn() {} },
   }
-  return { ctx, controller, agents }
+  return {
+    ctx, controller, agents,
+    setPersistence: persistence => services.set('sessionPersistence', persistence),
+  }
 }
 
 async function request(socketPath, method, path, body) {
@@ -51,7 +56,7 @@ async function request(socketPath, method, path, body) {
 }
 
 async function bridgeFixture(t) {
-  const { ctx, controller, agents } = fixture()
+  const { ctx, controller, agents, setPersistence } = fixture()
   const home = await new Promise((resolveHome, rejectHome) => {
     const prefix = join(tmpdir(), 'dsh-fractalbot-bridge-')
     import('node:fs/promises').then(({ mkdtemp }) => mkdtemp(prefix).then(resolveHome, rejectHome), rejectHome)
@@ -59,7 +64,7 @@ async function bridgeFixture(t) {
   const bridge = new FractalBotBridge({ ctx, controller, home, dshVersion: 'test' })
   await bridge.start()
   t.after(async () => { await bridge.close() })
-  return { bridge, controller, agents }
+  return { bridge, controller, agents, setPersistence }
 }
 
 test('host socket is private and reports health', async t => {
@@ -114,6 +119,66 @@ test('a delivery during a running turn queues a followup through compaction and 
   bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/start', data: { turn: 10 } })
   bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/end', data: { turn: 10, reason: { kind: 'completed' } } })
   assert.equal((await request(bridge.socketPath, 'GET', '/v1/deliveries/env-running?wait=1s')).body.status, 'done')
+})
+
+test('two consecutive fast-failed delivery turns degrade health and a later healthy delivery clears it', async t => {
+  const { bridge, agents } = await bridgeFixture(t)
+  agents.set('session-burry', { id: 'session-burry', status: 'idle' })
+  let now = Date.UTC(2026, 10, 6, 12, 0, 0)
+  bridge.now = () => now
+
+  for (const [turn, requestId] of [[20, 'fast-1'], [21, 'fast-2']]) {
+    const accepted = await request(bridge.socketPath, 'POST', '/v1/deliver', {
+      sessionId: 'session-burry', text: requestId, requestId, mode: 'followup',
+    })
+    assert.equal(accepted.status, 200)
+    bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/start', data: { turn }, time: now })
+    now += 4_999
+    bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/end', data: { turn, reason: { kind: 'error' } }, time: now })
+    now += 1
+  }
+  const degraded = await request(bridge.socketPath, 'GET', '/v1/health')
+  assert.deepEqual(degraded.body, {
+    ok: false,
+    degraded: 'turn-fast-fail',
+    sessions: [{ sessionId: 'session-burry', consecutiveFastFailures: 2 }],
+    version: '0.1.0',
+    dshVersion: 'test',
+  })
+
+  await request(bridge.socketPath, 'POST', '/v1/deliver', {
+    sessionId: 'session-burry', text: 'healthy', requestId: 'healthy-3', mode: 'followup',
+  })
+  bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/start', data: { turn: 22 }, time: now })
+  now += 5_001
+  bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/end', data: { turn: 22, reason: { kind: 'completed' } }, time: now })
+  assert.equal((await request(bridge.socketPath, 'GET', '/v1/health')).body.ok, true)
+})
+
+test('health reports a persisted sequence that stays behind a running session', async t => {
+  const { bridge, agents, setPersistence } = await bridgeFixture(t)
+  let now = Date.UTC(2026, 10, 6, 13, 0, 0)
+  bridge.now = () => now
+  agents.set('session-burry', { id: 'session-burry', status: 'running' })
+  setPersistence({ readFrom: async sessionId => ({ meta: { id: sessionId }, events: [{ seq: 1657 }] }) })
+  bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/start', data: { turn: 62 }, seq: 1658, time: now })
+  now += 5_001
+
+  const health = await request(bridge.socketPath, 'GET', '/v1/health')
+  assert.deepEqual(health.body, {
+    ok: false,
+    degraded: 'persisted-seq-stale',
+    sessions: [{ sessionId: 'session-burry', persistedSeqStale: true, observedSeq: 1658, persistedSeq: 1657 }],
+    version: '0.1.0',
+    dshVersion: 'test',
+  })
+  const session = await request(bridge.socketPath, 'GET', '/v1/sessions/session-burry')
+  assert.equal(session.body.persistedSeqStale, true)
+
+  bridge.observeSessionEvent({ id: 'session-burry' }, {
+    type: 'turn/end', data: { turn: 62, reason: { kind: 'completed' } }, seq: 1659, time: now,
+  })
+  assert.equal((await request(bridge.socketPath, 'GET', '/v1/health')).body.ok, true)
 })
 
 test('the bridge rejects attachments and does not replace a live socket', async t => {

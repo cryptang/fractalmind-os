@@ -40,7 +40,7 @@ runtimes:
   deepseekHarness:
     bridgeSocket: ~/.dsh/run/fractalbot.sock
     deliveryTimeoutSeconds: 20
-    # heartbeatRun only; default is 45 minutes after acceptance.
+    # Any bridge delivery; default is 45 minutes after acceptance.
     completionTimeoutSeconds: 2700
 
 agents:
@@ -54,9 +54,10 @@ agents:
 `cdpEndpoint` is optional and retained only as a compatibility fallback. If it
 is also configured, FractalBot uses it only after the bridge cannot be reached;
 it never opens a debugging port itself. A bridge delivery while a turn is
-generating or compacting is queued as a DSH `followup`. If the bridge remains
-unavailable after bounded exponential backoff, FractalBot tells the sender the
-message was not queued.
+generating or compacting is queued as a DSH `followup`. FractalBot waits for
+that delivery's terminal DSH turn; if the bridge remains unavailable after
+bounded exponential backoff or that turn fails, it tells the sender the message
+was not delivered and must be resent.
 
 ## Rebuild FractalBot with a recoverable backup
 

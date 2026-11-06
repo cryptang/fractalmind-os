@@ -42,9 +42,10 @@ const (
 type Presence string
 
 const (
-	Online  Presence = "online"
-	Offline Presence = "offline" // deliveries wait in a durable queue
-	Unknown Presence = "unknown"
+	Online   Presence = "online"
+	Offline  Presence = "offline"  // deliveries wait in a durable queue
+	Degraded Presence = "degraded" // reachable, but its runtime health reports a delivery risk
+	Unknown  Presence = "unknown"
 )
 
 // Capabilities are what a runtime can do. Callers decide from these, never
@@ -58,9 +59,9 @@ type Capabilities struct {
 	Start bool `json:"start"`
 	// HardStop: the runtime can stop an agent's work at process level.
 	HardStop bool `json:"hard_stop"`
-	// CompletionAware: Mode HeartbeatRun waits for the terminal outcome.
+	// CompletionAware: this runtime can wait for a delivery's terminal outcome.
 	CompletionAware bool `json:"completion_aware"`
-	// PresenceKnown: Presence can answer Online or Offline.
+	// PresenceKnown: Presence can answer Online, Offline, or Degraded.
 	PresenceKnown bool `json:"presence_known"`
 }
 

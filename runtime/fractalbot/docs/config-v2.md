@@ -141,7 +141,7 @@ An agent has one runtime. To send one workspace's messages to one runtime and it
 | `codexApp` | Runs `codex queue --thread <session>` in the workspace. Codex's own queue holds the message until the thread is free. | `codex` (executable, default `codex` on PATH), `deliveryTimeoutSeconds` |
 | `antigravity` | Writes the agent's inbox `<dataDir>/inbox/<agent>/`. `fractalbot relay`, started as an Antigravity sidecar, forwards each envelope to `<session>` with `agentapi send-message`. | `agentapi` (executable, default `agentapi` on PATH), `deliveryTimeoutSeconds` |
 | `geminiApp` | macOS only. Writes the agent's inbox `<dataDir>/inbox/<agent>/`. `fractalbot relay` delivers each envelope to the pinned Gemini macOS App conversation via macOS Accessibility (`AXUIElement`) without activating the window or touching the clipboard. | `bundleId` (default `com.google.GeminiMacOS`), `deliveryTimeoutSeconds` |
-| `deepseekHarness` | Uses the DSH host bridge to resume the configured session and queue a valid user followup. A followup arriving during generation or compaction waits for the next turn. It has no durable queue while DSH is closed. | `bridgeSocket` (preferred private Unix socket), optional `cdpEndpoint` compatibility fallback, `targetSelector`, `deliveryTimeoutSeconds`, `completionTimeoutSeconds` (45 minutes by default for `heartbeatRun`) |
+| `deepseekHarness` | Uses the DSH host bridge to resume the configured session and queue a valid user followup. A followup arriving during generation or compaction waits for the next turn. It has no durable queue while DSH is closed. | `bridgeSocket` (preferred private Unix socket), optional `cdpEndpoint` compatibility fallback, `targetSelector`, `deliveryTimeoutSeconds`, `completionTimeoutSeconds` (45 minutes by default after bridge acceptance) |
 | `agentManager` | Runs the workspace's agent-manager `assign <session>`. | `script` (default `.claude/skills/agent-manager/scripts/main.py`), `assignTimeoutSeconds`, `startIfMissing` |
 
 The inbox format is specified in [inbox-protocol.md](inbox-protocol.md).
@@ -161,7 +161,10 @@ session-controller API, so it can resume a non-visible session and enqueue a
 followup while the current turn is generating or compacting. Set
 `cdpEndpoint` only if you intentionally retain the old loopback-CDP fallback;
 FractalBot selects it only after the bridge socket is unavailable. Each Harness
-agent still needs its stable DSH session ID (`session-<UUID>`).
+agent still needs its stable DSH session ID (`session-<UUID>`). A bridge-backed
+delivery waits for its terminal DSH turn (up to `completionTimeoutSeconds`), so
+an immediate failed turn is reported back to the original sender rather than
+being treated as a durable queue acceptance.
 
 Start the relay from a Claude Desktop session's start hook:
 

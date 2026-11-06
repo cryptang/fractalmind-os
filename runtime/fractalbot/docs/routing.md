@@ -102,6 +102,12 @@ No `--remote-debugging-port` is needed. FractalBot retries an unavailable
 bridge socket for a bounded interval; if it still cannot queue the message, it
 reports that failure back to the originating chat. `cdpEndpoint` is an optional
 legacy fallback and is used only when the bridge itself is unreachable.
+A bridge-backed delivery is only successful once its DSH turn ends; an immediate
+failed turn is likewise reported back to the originating chat so the sender can
+resend it.
+After two consecutive delivery turns fail in under five seconds, or when the
+public persistence log falls behind live session events for over five seconds,
+the bridge reports degraded health and `/status` shows `degraded` presence.
 
 ### agent-manager
 
@@ -119,7 +125,7 @@ legacy fallback and is used only when the bridge itself is unreachable.
 | Starts work in an idle session | yes | yes | yes | yes |
 | Can start a stopped agent | no | no | no | yes |
 | Can stop work at process level | no | no | no | yes |
-| Waits for a heartbeat's terminal outcome | no | no | yes (`mode: heartbeatRun`) | yes (`mode: heartbeatRun`) |
+| Waits for terminal outcome | no | no | yes (every bridge delivery) | yes (`mode: heartbeatRun`) |
 | Presence in `/status` | relay running | unknown | bridge health + session | agent-manager status |
 
 ## Observability

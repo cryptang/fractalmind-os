@@ -242,7 +242,7 @@ type DeepSeekHarnessRuntime struct {
 	// TargetSelector optionally matches the DeepSeek Harness page title or URL.
 	TargetSelector         string `yaml:"targetSelector,omitempty"`
 	DeliveryTimeoutSeconds int    `yaml:"deliveryTimeoutSeconds,omitempty"`
-	// CompletionTimeoutSeconds bounds a bridge-backed heartbeatRun after DSH
+	// CompletionTimeoutSeconds bounds a bridge-backed delivery after DSH
 	// accepted it. Zero uses the 45-minute runtime default.
 	CompletionTimeoutSeconds int `yaml:"completionTimeoutSeconds,omitempty"`
 }

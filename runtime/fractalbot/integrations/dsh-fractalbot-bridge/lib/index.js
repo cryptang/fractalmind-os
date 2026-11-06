@@ -14,6 +14,11 @@ const MAX_WAIT_MS = 30_000
 const MAX_DELIVERIES = 1000
 const TERMINAL_RETENTION_MS = 24 * 60 * 60 * 1000
 const CLEANUP_INTERVAL_MS = 60 * 60 * 1000
+// A normal in-memory→disk write is deliberately batched by DSH. Do not call
+// that short window a failure; this catches a writer that has actually stopped
+// advancing while the agent continues to emit events.
+const PERSISTENCE_STALE_MS = 5_000
+const FAST_FAILURE_MS = 5_000
 const instances = globalThis[Symbol.for('yubing.dsh.fractalbot-bridge.instances')]
   ?? (globalThis[Symbol.for('yubing.dsh.fractalbot-bridge.instances')] = new Map())
 
@@ -116,6 +121,19 @@ function statusOf(agent, fallback = 'idle') {
   return agent?.status === 'running' ? 'running' : fallback
 }
 
+function eventTime(event, fallback) {
+  return Number.isFinite(event?.time) ? event.time : fallback
+}
+
+function latestSequence(inspection) {
+  if (!Array.isArray(inspection?.events)) return undefined
+  for (let index = inspection.events.length - 1; index >= 0; index--) {
+    const sequence = inspection.events[index]?.seq
+    if (Number.isSafeInteger(sequence) && sequence >= 0) return sequence
+  }
+  return undefined
+}
+
 /**
  * A host-scoped bridge. It talks only to DSH public host services: the
  * session controller handles resume, correct user-message attribution, and
@@ -138,6 +156,10 @@ export class FractalBotBridge {
     this.statuses = new Map()
     this.lastTurnEndedAt = new Map()
     this.turnDeliveries = new Map()
+    this.turnStartedAt = new Map()
+    this.fastFailures = new Map()
+    this.observedSequences = new Map()
+    this.persistence = new Map()
     this.waiters = new Set()
   }
 
@@ -238,6 +260,9 @@ export class FractalBotBridge {
   observeSessionEvent(session, event) {
     const sessionId = session?.id
     if (!sessionId || !event || typeof event.type !== 'string') return
+    if (Number.isSafeInteger(event.seq) && event.seq >= 0) {
+      this.observedSequences.set(sessionId, { seq: event.seq, observedAt: this.now() })
+    }
     if (event.type === 'turn/start') {
       this.statuses.set(sessionId, 'running')
       const ids = []
@@ -249,25 +274,46 @@ export class FractalBotBridge {
           ids.push(delivery.requestId)
         }
       }
-      this.turnDeliveries.set(`${sessionId}:${event.data?.turn}`, ids)
+      const key = `${sessionId}:${event.data?.turn}`
+      this.turnDeliveries.set(key, ids)
+      this.turnStartedAt.set(key, eventTime(event, this.now()))
       this.publish()
       return
     }
     if (event.type === 'turn/end') {
       this.statuses.set(sessionId, 'idle')
-      this.lastTurnEndedAt.set(sessionId, new Date(event.time || Date.now()).toISOString())
+      // Sequence divergence is meaningful only while the writer should be
+      // keeping up with a running turn. Do not leave an old transient lag as
+      // a permanent degraded state once that turn has ended.
+      this.persistence.delete(sessionId)
+      const endedAt = eventTime(event, this.now())
+      this.lastTurnEndedAt.set(sessionId, new Date(endedAt).toISOString())
       const key = `${sessionId}:${event.data?.turn}`
-      for (const requestId of this.turnDeliveries.get(key) || []) {
+      const requestIds = this.turnDeliveries.get(key) || []
+      const state = completionState(event.data?.reason)
+      for (const requestId of requestIds) {
         const delivery = this.deliveries.get(requestId)
         if (delivery?.state === 'running') {
-          delivery.state = completionState(event.data?.reason)
+          delivery.state = state
           delivery.sessionStatus = 'idle'
           delivery.turn = event.data?.turn
-          delivery.completedAt = new Date(event.time || Date.now()).toISOString()
+          delivery.completedAt = new Date(endedAt).toISOString()
           if (delivery.state === 'failed') delivery.error = event.data?.reason?.kind || 'turn_failed'
         }
       }
+      if (requestIds.length > 0) {
+        const startedAt = this.turnStartedAt.get(key)
+        const fastFailure = state === 'failed' && startedAt !== undefined && endedAt - startedAt >= 0 && endedAt - startedAt < FAST_FAILURE_MS
+        if (fastFailure) {
+          const failures = (this.fastFailures.get(sessionId) || 0) + 1
+          this.fastFailures.set(sessionId, failures)
+          if (failures === 2) this.ctx.logger?.warn?.(`FractalBot bridge detected two consecutive fast-failed delivery turns for ${sessionId}`)
+        } else {
+          this.fastFailures.delete(sessionId)
+        }
+      }
       this.turnDeliveries.delete(key)
+      this.turnStartedAt.delete(key)
       this.publish()
     }
   }
@@ -276,7 +322,7 @@ export class FractalBotBridge {
     try {
       const url = new URL(request.url || '/', 'http://unix')
       if (request.method === 'GET' && url.pathname === '/v1/health') {
-        send(response, 200, { ok: true, version: VERSION, dshVersion: this.dshVersion })
+        send(response, 200, await this.health())
         return
       }
       if (request.method === 'POST' && url.pathname === '/v1/deliver') {
@@ -318,12 +364,86 @@ export class FractalBotBridge {
     const agent = registry?.get?.(sessionId)
     const status = statusOf(agent, this.statuses.get(sessionId) || 'idle')
     this.statuses.set(sessionId, status)
+    await this.observePersistence(sessionId, status)
+    const persistence = this.persistence.get(sessionId)
     return {
       exists: true,
       live: agent !== undefined,
       status,
       ...(this.lastTurnEndedAt.has(sessionId) ? { lastTurnEndedAt: this.lastTurnEndedAt.get(sessionId) } : {}),
+      ...(persistence?.stale ? {
+        persistedSeqStale: true,
+        observedSeq: persistence.observedSeq,
+        persistedSeq: persistence.persistedSeq,
+      } : {}),
     }
+  }
+
+  async observePersistence(sessionId, status) {
+    const observed = this.observedSequences.get(sessionId)
+    // sessionController.inspect() returns the in-memory Session snapshot while
+    // a session is attached. That is deliberately not used here: it cannot
+    // reveal a stopped writer. readFrom() is the public persistence service's
+    // detached physical-log read and remains non-mutating.
+    const persistence = this.ctx.get?.('sessionPersistence') ?? this.ctx.sessionPersistence
+    if (observed === undefined || typeof persistence?.readFrom !== 'function') return
+    const abort = new AbortController()
+    const timeout = setTimeout(() => abort.abort(), 1_000)
+    timeout.unref?.()
+    let persisted
+    try {
+      persisted = await persistence.readFrom(sessionId, 0, abort.signal)
+    } catch {
+      // A transient persistence read must not itself mark DSH unhealthy.
+      return
+    } finally {
+      clearTimeout(timeout)
+    }
+    const persistedSeq = latestSequence(persisted)
+    if (persistedSeq === undefined) return
+    const stale = status === 'running'
+      && persistedSeq < observed.seq
+      && this.now() - observed.observedAt >= PERSISTENCE_STALE_MS
+    this.persistence.set(sessionId, { observedSeq: observed.seq, persistedSeq, stale })
+  }
+
+  async health() {
+    // Refresh active sessions here so a caller does not need to poll each
+    // session endpoint separately. session() compares the live event stream
+    // with the persistence service's physical read-only log.
+    const running = [...this.observedSequences.keys()]
+      .filter(sessionId => this.statuses.get(sessionId) === 'running')
+    await Promise.all(running.map(async sessionId => {
+      try { await this.session(sessionId) } catch {}
+    }))
+
+    const sessions = []
+    for (const [sessionId, failures] of this.fastFailures) {
+      if (failures >= 2) sessions.push({ sessionId, consecutiveFastFailures: failures })
+    }
+    for (const [sessionId, persistence] of this.persistence) {
+      if (!persistence.stale) continue
+      const current = sessions.find(session => session.sessionId === sessionId)
+      if (current !== undefined) {
+        current.persistedSeqStale = true
+        current.observedSeq = persistence.observedSeq
+        current.persistedSeq = persistence.persistedSeq
+      } else {
+        sessions.push({ sessionId, persistedSeqStale: true, observedSeq: persistence.observedSeq, persistedSeq: persistence.persistedSeq })
+      }
+    }
+    const fastFailure = sessions.some(session => session.consecutiveFastFailures !== undefined)
+    const stale = sessions.some(session => session.persistedSeqStale === true)
+    if (fastFailure || stale) {
+      return {
+        ok: false,
+        degraded: fastFailure ? 'turn-fast-fail' : 'persisted-seq-stale',
+        sessions,
+        version: VERSION,
+        dshVersion: this.dshVersion,
+      }
+    }
+    return { ok: true, version: VERSION, dshVersion: this.dshVersion }
   }
 
   async deliver(input) {

@@ -42,7 +42,7 @@ channels:
 #   # Preferred: the DSH FractalBot bridge plugin owns this private Unix socket.
 #   # It queues a followup behind an active turn; no debugging port is needed.
 #   deepseekHarness: {bridgeSocket: ~/.dsh/run/fractalbot.sock}
-#   # heartbeatRun waits up to 45 minutes by default after a bridge acceptance.
+#   # A bridge delivery waits up to 45 minutes by default after acceptance.
 #   # deepseekHarness: {bridgeSocket: ~/.dsh/run/fractalbot.sock, completionTimeoutSeconds: 2700}
 #   # Optional compatibility fallback only when the bridge socket is absent:
 #   # deepseekHarness: {bridgeSocket: ~/.dsh/run/fractalbot.sock, cdpEndpoint: http://127.0.0.1:9224}
