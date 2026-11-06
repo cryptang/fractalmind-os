@@ -229,12 +229,15 @@ type GeminiAppRuntime struct {
 }
 
 // DeepSeekHarnessRuntime delivers to an explicitly configured DeepSeek Harness
-// Desktop session through its locally exposed Chromium DevTools endpoint. The
-// app must be launched with a loopback remote-debugging port; FractalBot never
-// enables remote debugging itself.
+// Desktop session. bridgeSocket is the preferred private host-plugin transport;
+// cdpEndpoint remains a compatibility fallback for a separately enabled
+// loopback DevTools endpoint.
 type DeepSeekHarnessRuntime struct {
+	// BridgeSocket is the private Unix socket exposed by the DSH FractalBot
+	// bridge plugin, for example ~/.dsh/run/fractalbot.sock.
+	BridgeSocket string `yaml:"bridgeSocket,omitempty"`
 	// CDPEndpoint is the local Chromium DevTools endpoint, for example
-	// http://127.0.0.1:9224.
+	// http://127.0.0.1:9224. It is used only when BridgeSocket is unavailable.
 	CDPEndpoint string `yaml:"cdpEndpoint,omitempty"`
 	// TargetSelector optionally matches the DeepSeek Harness page title or URL.
 	TargetSelector         string `yaml:"targetSelector,omitempty"`

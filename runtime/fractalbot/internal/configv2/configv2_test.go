@@ -230,6 +230,18 @@ agents:
 	if got := cfg.Agents["harness"].Runtime; got != RuntimeDeepSeekHarness {
 		t.Fatalf("runtime: %q", got)
 	}
+	withBridge := strings.Replace(withHarness, "cdpEndpoint: http://127.0.0.1:9224", "bridgeSocket: ~/.dsh/run/fractalbot.sock", 1)
+	cfg, err = Parse([]byte(withBridge), f.platform)
+	if err != nil {
+		t.Fatalf("bridge-only runtime: %v", err)
+	}
+	if got := cfg.Runtimes.DeepSeekHarness.BridgeSocket; got != filepath.Join(f.home, ".dsh", "run", "fractalbot.sock") {
+		t.Fatalf("bridge socket: %q", got)
+	}
+	missingTransport := strings.Replace(withHarness, "    cdpEndpoint: http://127.0.0.1:9224\n", "", 1)
+	if _, err := Parse([]byte(missingTransport), f.platform); err == nil || !strings.Contains(err.Error(), "bridgeSocket or cdpEndpoint") {
+		t.Fatalf("missing DSH transport: %v", err)
+	}
 
 	invalidEndpoint := strings.Replace(withHarness, "http://127.0.0.1:9224", "http://192.168.1.2:9224", 1)
 	if _, err := Parse([]byte(invalidEndpoint), f.platform); err == nil || !strings.Contains(err.Error(), "must use localhost") {

@@ -141,24 +141,27 @@ An agent has one runtime. To send one workspace's messages to one runtime and it
 | `codexApp` | Runs `codex queue --thread <session>` in the workspace. Codex's own queue holds the message until the thread is free. | `codex` (executable, default `codex` on PATH), `deliveryTimeoutSeconds` |
 | `antigravity` | Writes the agent's inbox `<dataDir>/inbox/<agent>/`. `fractalbot relay`, started as an Antigravity sidecar, forwards each envelope to `<session>` with `agentapi send-message`. | `agentapi` (executable, default `agentapi` on PATH), `deliveryTimeoutSeconds` |
 | `geminiApp` | macOS only. Writes the agent's inbox `<dataDir>/inbox/<agent>/`. `fractalbot relay` delivers each envelope to the pinned Gemini macOS App conversation via macOS Accessibility (`AXUIElement`) without activating the window or touching the clipboard. | `bundleId` (default `com.google.GeminiMacOS`), `deliveryTimeoutSeconds` |
-| `deepseekHarness` | Selects the configured DSH session under the configured workspace, verifies the selection, then submits through an explicitly enabled loopback CDP endpoint. It has no durable queue, so the app and endpoint must be available. | `cdpEndpoint` (required, loopback HTTP URL), `targetSelector`, `deliveryTimeoutSeconds` |
+| `deepseekHarness` | Uses the DSH host bridge to resume the configured session and queue a valid user followup. A followup arriving during generation or compaction waits for the next turn. It has no durable queue while DSH is closed. | `bridgeSocket` (preferred private Unix socket), optional `cdpEndpoint` compatibility fallback, `targetSelector`, `deliveryTimeoutSeconds` |
 | `agentManager` | Runs the workspace's agent-manager `assign <session>`. | `script` (default `.claude/skills/agent-manager/scripts/main.py`), `assignTimeoutSeconds`, `startIfMissing` |
 
 The inbox format is specified in [inbox-protocol.md](inbox-protocol.md).
 
-To use `deepseekHarness`, fully quit DeepSeek Harness Desktop and launch it
-with a local debugging port, for example:
+To use `deepseekHarness`, install and mount
+[`dsh-fractalbot-bridge`](../integrations/dsh-fractalbot-bridge/INSTALL.md) in
+the DSH profile, then configure its private Unix socket:
 
-```sh
-open -a "DeepSeek Harness" --args --remote-debugging-port=9224
+```yaml
+runtimes:
+  deepseekHarness:
+    bridgeSocket: ~/.dsh/run/fractalbot.sock
 ```
 
-Then configure `runtimes.deepseekHarness.cdpEndpoint` as
-`http://127.0.0.1:9224`, and set each Harness agent's `session` to its stable
-DSH session ID (`session-<UUID>`). The runtime deliberately requires a
-loopback endpoint, only accepts the app's `dsh-app://app` page, and verifies
-that the selected session belongs to the agent's configured workspace before it
-writes to a composer.
+No `--remote-debugging-port` is required. The bridge uses the public DSH
+session-controller API, so it can resume a non-visible session and enqueue a
+followup while the current turn is generating or compacting. Set
+`cdpEndpoint` only if you intentionally retain the old loopback-CDP fallback;
+FractalBot selects it only after the bridge socket is unavailable. Each Harness
+agent still needs its stable DSH session ID (`session-<UUID>`).
 
 Start the relay from a Claude Desktop session's start hook:
 
@@ -220,7 +223,7 @@ This exposes `fractalbot_send_message` and `fractalbot_gateway_health` over stan
 | `prompt` / `promptFile` | Exactly one. `promptFile` is relative to the agent's workspace and is read on every run. |
 | `backoff` | Lower-frequency levels the agent may switch to with `fractalbot heartbeat cron set`. |
 | `resetOnInbound` | A message to this job's agent restores `cron`. Other agents' messages do not. |
-| `mode: heartbeatRun` | `agentManager` agents only. Runs agent-manager's heartbeat lifecycle and waits for its outcome. |
+| `mode: heartbeatRun` | `agentManager` and bridge-backed `deepseekHarness` agents. Waits for the runtime's terminal outcome. |
 | `timezone`, `timeoutSeconds` | Optional overrides. |
 
 The gateway appends to every scheduled prompt the commands for reporting an outcome and, when `backoff` is set, for changing the frequency. See [heartbeat.md](heartbeat.md).

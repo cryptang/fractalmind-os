@@ -17,27 +17,40 @@ import (
 
 const defaultDeepSeekHarnessDeliveryTimeout = 20 * time.Second
 
-// DeepSeekHarness sends prompts to one named DeepSeek Harness Desktop session
-// through the app's explicitly enabled local Chromium DevTools endpoint. It
-// deliberately has no durable queue: DeepSeek Harness does not expose one.
+// Leave time for the configured CDP compatibility fallback after proving the
+// private bridge is unavailable. The bridge retry loop is bounded even when a
+// caller configured a much longer delivery deadline.
+const maxDeepSeekHarnessBridgeRetryWindow = 5 * time.Second
+
+// DeepSeekHarness sends prompts to one named DeepSeek Harness Desktop session.
+// Its preferred route is the app's private host plugin socket; CDP is retained
+// only for an explicitly configured compatibility fallback. It deliberately
+// has no durable queue while the Harness host is not running.
 type DeepSeekHarness struct {
+	// BridgeSocket is the private Unix socket supplied by the DSH host plugin.
+	// When configured, it is preferred over the legacy CDP transport.
+	BridgeSocket   string
 	CDPEndpoint    string
 	TargetSelector string
 	Timeout        time.Duration
 
-	httpClient *http.Client
-	dialer     *websocket.Dialer
+	httpClient       *http.Client
+	bridgeHTTPClient *http.Client
+	dialer           *websocket.Dialer
 }
 
 func (DeepSeekHarness) Name() string { return "deepseekHarness" }
 
-func (DeepSeekHarness) Capabilities() Capabilities {
+func (d DeepSeekHarness) Capabilities() Capabilities {
+	if strings.TrimSpace(d.BridgeSocket) != "" {
+		return Capabilities{WakesIdle: true, PresenceKnown: true, CompletionAware: true}
+	}
 	return Capabilities{WakesIdle: true, PresenceKnown: true}
 }
 
 func (d DeepSeekHarness) Deliver(ctx context.Context, target Target, req Request) Result {
-	if req.Mode != Assign {
-		return failed(req, errors.New("deepseekHarness supports assign only"))
+	if req.Mode != Assign && req.Mode != HeartbeatRun {
+		return failed(req, errors.New("deepseekHarness supports assign or heartbeatRun"))
 	}
 	if strings.TrimSpace(req.Prompt) == "" {
 		return failed(req, errors.New("prompt is empty"))
@@ -46,12 +59,50 @@ func (d DeepSeekHarness) Deliver(ctx context.Context, target Target, req Request
 	if sessionID == "" {
 		return failed(req, errors.New("deepseekHarness target session is required"))
 	}
-	workspace := filepath.Base(filepath.Clean(strings.TrimSpace(target.Workspace)))
-	if workspace == "." || workspace == string(filepath.Separator) || workspace == "" {
-		return failed(req, errors.New("deepseekHarness target workspace is required"))
-	}
 	ctx, cancel := context.WithTimeout(ctx, d.deliveryTimeout())
 	defer cancel()
+	if strings.TrimSpace(d.BridgeSocket) != "" {
+		bridgeCtx, bridgeCancel := context.WithTimeout(ctx, d.bridgeRetryWindow())
+		accepted, err := d.bridgeDeliver(bridgeCtx, target, req)
+		bridgeCancel()
+		if err == nil {
+			if req.Mode == HeartbeatRun {
+				accepted, err = d.bridgeWaitForCompletion(ctx, req.Envelope.ID)
+				if err != nil {
+					return Result{Status: Failed, EnvelopeID: req.Envelope.ID, Location: bridgeLocation(req.Envelope.ID, accepted.Delivery.Turn), Err: err}
+				}
+				return Result{Status: Completed, EnvelopeID: req.Envelope.ID, Location: bridgeLocation(req.Envelope.ID, accepted.Delivery.Turn)}
+			}
+			status := Delivered
+			if accepted.Queued {
+				status = Queued
+			}
+			return Result{Status: status, EnvelopeID: req.Envelope.ID, Location: bridgeLocation(req.Envelope.ID, accepted.Delivery.Turn)}
+		}
+		var unavailable *bridgeUnavailableError
+		if !errors.As(err, &unavailable) || strings.TrimSpace(d.CDPEndpoint) == "" {
+			return failed(req, err)
+		}
+	}
+	if req.Mode == HeartbeatRun {
+		return failed(req, errors.New("deepseekHarness CDP fallback cannot wait for completion"))
+	}
+	return d.deliverCDP(ctx, target, req)
+}
+
+func bridgeLocation(requestID string, turn *int) string {
+	if turn != nil {
+		return fmt.Sprintf("DeepSeek Harness bridge delivery %s (turn %d)", requestID, *turn)
+	}
+	return "DeepSeek Harness bridge delivery " + requestID
+}
+
+func (d DeepSeekHarness) deliverCDP(ctx context.Context, target Target, req Request) Result {
+	sessionID := strings.TrimSpace(target.Session)
+	workspace := filepath.Base(filepath.Clean(strings.TrimSpace(target.Workspace)))
+	if workspace == "." || workspace == string(filepath.Separator) || workspace == "" {
+		return failed(req, errors.New("deepseekHarness target workspace is required for CDP fallback"))
+	}
 	cdpTarget, err := d.target(ctx)
 	if err != nil {
 		return failed(req, err)
@@ -66,9 +117,21 @@ func (d DeepSeekHarness) Deliver(ctx context.Context, target Target, req Request
 	return Result{Status: Delivered, EnvelopeID: req.Envelope.ID, Location: fmt.Sprintf("DeepSeek Harness session %s in workspace %s", sessionID, workspace)}
 }
 
-// Presence reports whether an eligible DeepSeek Harness page is currently
-// reachable through the configured local DevTools endpoint.
-func (d DeepSeekHarness) Presence(ctx context.Context, _ Target) Presence {
+// Presence uses the bridge's health plus session endpoint when configured;
+// CDP remains only the compatibility fallback when the bridge is unreachable.
+func (d DeepSeekHarness) Presence(ctx context.Context, target Target) Presence {
+	if strings.TrimSpace(d.BridgeSocket) != "" {
+		presenceCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		presence, err := d.bridgePresence(presenceCtx, target)
+		if err == nil {
+			return presence
+		}
+		var unavailable *bridgeUnavailableError
+		if !errors.As(err, &unavailable) || strings.TrimSpace(d.CDPEndpoint) == "" {
+			return Offline
+		}
+	}
 	if strings.TrimSpace(d.CDPEndpoint) == "" {
 		return Offline
 	}
@@ -85,6 +148,17 @@ func (d DeepSeekHarness) deliveryTimeout() time.Duration {
 		return d.Timeout
 	}
 	return defaultDeepSeekHarnessDeliveryTimeout
+}
+
+func (d DeepSeekHarness) bridgeRetryWindow() time.Duration {
+	window := maxDeepSeekHarnessBridgeRetryWindow
+	if d.Timeout > 0 && d.Timeout < 2*window {
+		window = d.Timeout / 2
+	}
+	if window < bridgeRetryInitial {
+		return bridgeRetryInitial
+	}
+	return window
 }
 
 type deepSeekHarnessCDPTarget struct {

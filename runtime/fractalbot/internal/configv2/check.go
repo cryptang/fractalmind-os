@@ -119,7 +119,12 @@ func (r Report) Write(w io.Writer) {
 		case RuntimeGeminiApp:
 			fmt.Fprintf(w, "    Gemini App conversation %s (inbox %s)\n", a.Session, paths.Inbox(name))
 		case RuntimeDeepSeekHarness:
-			fmt.Fprintf(w, "    DeepSeek Harness CDP %s\n", cfg.Runtimes.DeepSeekHarness.CDPEndpoint)
+			if socket := cfg.Runtimes.DeepSeekHarness.BridgeSocket; socket != "" {
+				fmt.Fprintf(w, "    DeepSeek Harness bridge %s\n", socket)
+			}
+			if endpoint := cfg.Runtimes.DeepSeekHarness.CDPEndpoint; endpoint != "" {
+				fmt.Fprintf(w, "    DeepSeek Harness CDP fallback %s\n", endpoint)
+			}
 		case RuntimeAgentManager:
 			fmt.Fprintf(w, "    agent-manager agent %s via %s\n", a.Session, cfg.AgentManagerScript(a))
 		}

@@ -75,6 +75,34 @@ The inbox format is specified in [inbox-protocol.md](inbox-protocol.md).
 - **Requirements.** No App debugging port, inbox relay or per-workspace script is needed.
 - **Setup.** Find the thread ID in Codex and set it as the agent's `session`. Set `runtimes.codexApp.codex` when `codex` is not on the gateway's PATH.
 
+### DeepSeek Harness Desktop
+
+`runtime: deepseekHarness` uses the private Unix socket exposed by the
+`@yubing/dsh-fractalbot-bridge` host plugin. It targets the configured DSH
+session directly, including a session that is not visible in the desktop UI.
+If the session is generating or compacting, the plugin adds the inbound message
+as a normal user `followup`; DSH runs it after the current turn rather than
+discarding it.
+
+```yaml
+runtimes:
+  deepseekHarness:
+    bridgeSocket: ~/.dsh/run/fractalbot.sock
+agents:
+  burry:
+    workspace: ~/burry-claw
+    runtime: deepseekHarness
+    session: session-00000000-0000-0000-0000-000000000000
+    channels: [feishu.burry]
+```
+
+Mount the plugin in the DSH desktop profile as described in
+[`integrations/dsh-fractalbot-bridge/INSTALL.md`](../integrations/dsh-fractalbot-bridge/INSTALL.md).
+No `--remote-debugging-port` is needed. FractalBot retries an unavailable
+bridge socket for a bounded interval; if it still cannot queue the message, it
+reports that failure back to the originating chat. `cdpEndpoint` is an optional
+legacy fallback and is used only when the bridge itself is unreachable.
+
 ### agent-manager
 
 `runtime: agentManager` runs the workspace's agent-manager `assign <session>` with the prompt on standard input. The session defaults to `main`. Delivery means agent-manager accepted the task.
@@ -85,14 +113,14 @@ The inbox format is specified in [inbox-protocol.md](inbox-protocol.md).
 
 ### Capabilities
 
-| | claudeDesktop | codexApp | agentManager |
-| --- | --- | --- | --- |
-| Durable while the session is closed | yes (inbox) | yes (Codex queue) | no |
-| Starts work in an idle session | yes | yes | yes |
-| Can start a stopped agent | no | no | yes |
-| Can stop work at process level | no | no | yes |
-| Waits for a heartbeat's terminal outcome | no | no | yes (`mode: heartbeatRun`) |
-| Presence in `/status` | relay running | unknown | agent-manager status |
+| | claudeDesktop | codexApp | deepseekHarness (bridge) | agentManager |
+| --- | --- | --- | --- | --- |
+| Durable while the session is closed | yes (inbox) | yes (Codex queue) | no | no |
+| Starts work in an idle session | yes | yes | yes | yes |
+| Can start a stopped agent | no | no | no | yes |
+| Can stop work at process level | no | no | no | yes |
+| Waits for a heartbeat's terminal outcome | no | no | yes (`mode: heartbeatRun`) | yes (`mode: heartbeatRun`) |
+| Presence in `/status` | relay running | unknown | bridge health + session | agent-manager status |
 
 ## Observability
 

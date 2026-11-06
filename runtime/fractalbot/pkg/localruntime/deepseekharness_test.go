@@ -49,7 +49,9 @@ func TestDeepSeekHarnessDeliversToDSHAppTarget(t *testing.T) {
 	}))
 	defer cdp.Close()
 
-	runtime := DeepSeekHarness{CDPEndpoint: cdp.URL, Timeout: time.Second}
+	// A missing bridge is retried briefly, then CDP is used only because this
+	// explicit compatibility endpoint exists.
+	runtime := DeepSeekHarness{BridgeSocket: shortUnixSocketDir(t) + "/missing.sock", CDPEndpoint: cdp.URL, Timeout: 500 * time.Millisecond}
 	target := Target{Workspace: "/Users/yubing/burry-claw", Session: "session-12345678-1234-1234-1234-123456789abc"}
 	result := runtime.Deliver(context.Background(), target, request("wake up"))
 	if result.Status != Delivered || result.Err != nil || result.Location != "DeepSeek Harness session session-12345678-1234-1234-1234-123456789abc in workspace burry-claw" {

@@ -29,6 +29,14 @@ type fakeAdapter struct {
 	started  int
 }
 
+type recordingSink struct {
+	acks     []string
+	progress []string
+}
+
+func (s *recordingSink) Ack(text string)      { s.acks = append(s.acks, text) }
+func (s *recordingSink) Progress(text string) { s.progress = append(s.progress, text) }
+
 func (f *fakeAdapter) Name() string { return f.name }
 func (f *fakeAdapter) Capabilities() localruntime.Capabilities {
 	return localruntime.Capabilities{Start: true}
@@ -194,6 +202,24 @@ func TestScheduleDispatch(t *testing.T) {
 	st := r.Status(ctx)
 	if len(st) != 2 || st[0].Name != "burry" || st[0].LastDelivery == nil || st[0].LastDelivery.Source != "schedule:radar" {
 		t.Fatalf("status: %+v", st)
+	}
+}
+
+func TestFailedInboundDeliveryIsReportedToSender(t *testing.T) {
+	r, _, am := setup(t)
+	am.status = localruntime.Failed
+	sink := &recordingSink{}
+	reply, err := r.HandleIncomingStream(context.Background(), msg(map[string]interface{}{
+		"channel": "feishu", "receiver_id": "cli_b", "chat_id": "oc1", "text": "please handle this", "message_id": "failed-bridge",
+	}), sink)
+	if err != nil || reply != "" {
+		t.Fatalf("stream result: %q %v", reply, err)
+	}
+	if len(sink.acks) != 1 || len(sink.progress) != 1 || !strings.Contains(sink.progress[0], "not queued") || !strings.Contains(sink.progress[0], "burry") {
+		t.Fatalf("sender was not told about terminal delivery failure: %#v", sink)
+	}
+	if status := r.Status(context.Background()); status[0].LastDelivery == nil || status[0].LastDelivery.Status != string(localruntime.Failed) {
+		t.Fatalf("failed delivery was not recorded: %+v", status)
 	}
 }
 

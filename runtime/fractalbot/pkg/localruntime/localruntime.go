@@ -5,8 +5,8 @@
 //
 // Runtimes: Claude Desktop (a durable per-agent inbox consumed by a relay in
 // the agent's session), Codex App (the native queue of a pinned thread),
-// DeepSeek Harness Desktop (its active composer through an explicitly enabled
-// local CDP endpoint) and agent-manager (tmux agents). The inbox layout is the
+// DeepSeek Harness Desktop (its private host-plugin socket, with local CDP as
+// an explicit compatibility fallback) and agent-manager (tmux agents). The inbox layout is the
 // versioned on-disk protocol in docs/inbox-protocol.md, so any process can
 // produce or consume it.
 //

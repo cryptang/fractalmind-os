@@ -1,0 +1,147 @@
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import net from 'node:net'
+import { lstat, stat } from 'node:fs/promises'
+import { test } from 'node:test'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+
+import { FractalBotBridge } from '../lib/index.js'
+
+function fixture() {
+  const agents = new Map()
+  const controller = {
+    prompts: [],
+    async inspect(sessionId) {
+      if (sessionId !== 'session-burry') {
+        const error = new Error('session not found')
+        error.code = 'session/not-found'
+        throw error
+      }
+      return { meta: { id: sessionId } }
+    },
+    async prompt(request) {
+      this.prompts.push(request)
+      return { accepted: true }
+    },
+  }
+  const ctx = {
+    agents: { get: id => agents.get(id) },
+    logger: { info() {}, warn() {} },
+  }
+  return { ctx, controller, agents }
+}
+
+async function request(socketPath, method, path, body) {
+  const payload = body === undefined ? '' : JSON.stringify(body)
+  return await new Promise((resolveRequest, rejectRequest) => {
+    const req = http.request({
+      method,
+      path,
+      socketPath,
+      headers: body === undefined ? {} : { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) },
+    }, response => {
+      const chunks = []
+      response.on('data', chunk => chunks.push(chunk))
+      response.on('end', () => resolveRequest({ status: response.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }))
+    })
+    req.on('error', rejectRequest)
+    req.end(payload)
+  })
+}
+
+async function bridgeFixture(t) {
+  const { ctx, controller, agents } = fixture()
+  const home = await new Promise((resolveHome, rejectHome) => {
+    const prefix = join(tmpdir(), 'dsh-fractalbot-bridge-')
+    import('node:fs/promises').then(({ mkdtemp }) => mkdtemp(prefix).then(resolveHome, rejectHome), rejectHome)
+  })
+  const bridge = new FractalBotBridge({ ctx, controller, home, dshVersion: 'test' })
+  await bridge.start()
+  t.after(async () => { await bridge.close() })
+  return { bridge, controller, agents }
+}
+
+test('host socket is private and reports health', async t => {
+  const { bridge } = await bridgeFixture(t)
+  const directory = await stat(join(bridge.home, 'run'))
+  const socket = await lstat(bridge.socketPath)
+  assert.equal(directory.mode & 0o777, 0o700)
+  assert.equal(socket.mode & 0o777, 0o600)
+  assert.equal(socket.isSocket(), true)
+  const reply = await request(bridge.socketPath, 'GET', '/v1/health')
+  assert.deepEqual(reply, { status: 200, body: { ok: true, version: '0.1.0', dshVersion: 'test' } })
+})
+
+test('idle delivery is accepted as a normal text followup and completes with its turn', async t => {
+  const { bridge, controller, agents } = await bridgeFixture(t)
+  agents.set('session-burry', { id: 'session-burry', status: 'idle' })
+  const reply = await request(bridge.socketPath, 'POST', '/v1/deliver', {
+    sessionId: 'session-burry', text: 'new work', requestId: 'env-idle', mode: 'followup',
+  })
+  assert.equal(reply.status, 200)
+  assert.equal(reply.body.accepted, true)
+  assert.equal(reply.body.sessionStatus, 'idle')
+  assert.equal(controller.prompts.length, 1)
+  assert.deepEqual(controller.prompts[0], {
+    sessionId: 'session-burry', requestId: 'env-idle', content: [{ type: 'text', text: 'new work' }], mode: 'followup',
+  })
+  bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/start', data: { turn: 8 } })
+  bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/end', data: { turn: 8, reason: { kind: 'completed' } }, time: 42 })
+  const delivery = await request(bridge.socketPath, 'GET', '/v1/deliveries/env-idle')
+  assert.equal(delivery.body.status, 'done')
+  assert.equal(delivery.body.turn, 8)
+})
+
+test('a delivery during a running turn queues a followup through compaction and is idempotent', async t => {
+  const { bridge, controller, agents } = await bridgeFixture(t)
+  agents.set('session-burry', { id: 'session-burry', status: 'running' })
+  bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/start', data: { turn: 9 } })
+  const body = { sessionId: 'session-burry', text: 'owner message', requestId: 'env-running', mode: 'followup' }
+  const first = await request(bridge.socketPath, 'POST', '/v1/deliver', body)
+  const duplicate = await request(bridge.socketPath, 'POST', '/v1/deliver', body)
+  assert.equal(first.body.queued, true)
+  assert.equal(first.body.sessionStatus, 'running')
+  assert.equal(duplicate.body.accepted, true)
+  assert.equal(controller.prompts.length, 1, 'request id must enter DSH only once')
+
+  // A compaction remains inside turn 9. The queued followup must not be
+  // consumed until the next turn begins.
+  bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'compaction/start', data: { turn: 9 } })
+  bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'compaction/end', data: { turn: 9 } })
+  bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/end', data: { turn: 9, reason: { kind: 'completed' } } })
+  assert.equal((await request(bridge.socketPath, 'GET', '/v1/deliveries/env-running')).body.status, 'queued')
+  bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/start', data: { turn: 10 } })
+  bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/end', data: { turn: 10, reason: { kind: 'completed' } } })
+  assert.equal((await request(bridge.socketPath, 'GET', '/v1/deliveries/env-running?wait=1s')).body.status, 'done')
+})
+
+test('the bridge rejects attachments and does not replace a live socket', async t => {
+  const { bridge } = await bridgeFixture(t)
+  const attachments = await request(bridge.socketPath, 'POST', '/v1/deliver', {
+    sessionId: 'session-burry', text: 'x', requestId: 'attachments', attachments: [],
+  })
+  assert.equal(attachments.status, 400)
+  assert.equal(attachments.body.error, 'attachments_unsupported')
+
+  const contender = new FractalBotBridge({ ctx: { logger: {} }, controller: { prompt() {}, inspect() {} }, home: bridge.home })
+  await assert.rejects(contender.start(), /already (mounted|owns)/)
+})
+
+test('stale socket is removed only after its connection probe fails', async t => {
+  const { ctx, controller } = fixture()
+  const home = await new Promise((resolveHome, rejectHome) => {
+    import('node:fs/promises').then(({ mkdtemp, mkdir }) => mkdtemp(join(tmpdir(), 'dsh-fractalbot-stale-')).then(async value => {
+      await mkdir(join(value, 'run'), { mode: 0o700 })
+      resolveHome(value)
+    }, rejectHome), rejectHome)
+  })
+  const stale = join(home, 'run', 'fractalbot.sock')
+  const listener = net.createServer()
+  await new Promise((resolveListen, rejectListen) => listener.listen(stale, resolveListen).once('error', rejectListen))
+  await new Promise(resolveClose => listener.close(resolveClose))
+  const bridge = new FractalBotBridge({ ctx, controller, home })
+  await bridge.start()
+  t.after(async () => { await bridge.close() })
+  assert.equal((await lstat(stale)).isSocket(), true)
+})

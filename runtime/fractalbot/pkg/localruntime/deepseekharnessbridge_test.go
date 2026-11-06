@@ -1,0 +1,135 @@
+package localruntime
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func fakeHarnessBridge(t *testing.T, handler http.Handler) string {
+	t.Helper()
+	socket := filepath.Join(shortUnixSocketDir(t), "fractalbot.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: handler}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = listener.Close()
+	})
+	return socket
+}
+
+// macOS limits Unix-domain socket paths to 104 bytes, while testing.T's
+// default temporary path often exceeds that limit on CI.
+func shortUnixSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "fb-dsh-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func TestDeepSeekHarnessBridgeQueuesRunningTurn(t *testing.T) {
+	var deliveries atomic.Int32
+	socket := fakeHarnessBridge(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/deliver":
+			var request deepSeekHarnessBridgeDelivery
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Fatal(err)
+			}
+			if request.Mode != "followup" || request.SessionID != "session-12345678-1234-1234-1234-123456789abc" {
+				t.Fatalf("delivery: %+v", request)
+			}
+			deliveries.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"accepted": true, "queued": true, "sessionStatus": "running",
+				"delivery": map[string]any{"requestId": request.RequestID, "status": "queued"},
+			})
+		case "/v1/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case "/v1/sessions/session-12345678-1234-1234-1234-123456789abc":
+			_ = json.NewEncoder(w).Encode(map[string]any{"exists": true, "live": true, "status": "running"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	d := DeepSeekHarness{BridgeSocket: socket, Timeout: time.Second}
+	target := Target{Session: "session-12345678-1234-1234-1234-123456789abc"}
+	result := d.Deliver(context.Background(), target, request("owner message during compaction"))
+	if result.Status != Queued || result.Err != nil || deliveries.Load() != 1 {
+		t.Fatalf("delivery: %+v calls=%d", result, deliveries.Load())
+	}
+	if got := d.Presence(context.Background(), target); got != Online {
+		t.Fatalf("presence: %s", got)
+	}
+	if caps := d.Capabilities(); !caps.WakesIdle || !caps.PresenceKnown || !caps.CompletionAware || caps.DurableQueue {
+		t.Fatalf("capabilities: %+v", caps)
+	}
+}
+
+func TestDeepSeekHarnessBridgeRetriesUnavailableSocket(t *testing.T) {
+	dir := shortUnixSocketDir(t)
+	socket := filepath.Join(dir, "fractalbot.sock")
+	started := make(chan struct{})
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		listener, err := net.Listen("unix", socket)
+		if err != nil {
+			return
+		}
+		close(started)
+		server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/deliver" {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"accepted": true, "queued": false, "sessionStatus": "idle", "delivery": map[string]any{"status": "pending"}})
+		})}
+		_ = server.Serve(listener)
+	}()
+	d := DeepSeekHarness{BridgeSocket: socket, Timeout: 3 * time.Second}
+	result := d.Deliver(context.Background(), Target{Session: "session-12345678-1234-1234-1234-123456789abc"}, request("retry once bridge starts"))
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("fake bridge did not start")
+	}
+	if result.Status != Delivered || result.Err != nil {
+		t.Fatalf("retry delivery: %+v", result)
+	}
+}
+
+func TestDeepSeekHarnessBridgeRejectDoesNotFallBackToCDP(t *testing.T) {
+	var cdpCalls atomic.Int32
+	cdp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cdpCalls.Add(1)
+		http.Error(w, "CDP must not receive a bridge rejection", http.StatusInternalServerError)
+	}))
+	defer cdp.Close()
+	socket := fakeHarnessBridge(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/deliver" {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "prompt_rejected"})
+	}))
+	d := DeepSeekHarness{BridgeSocket: socket, CDPEndpoint: cdp.URL, Timeout: time.Second}
+	result := d.Deliver(context.Background(), Target{Session: "session-12345678-1234-1234-1234-123456789abc"}, request("do not use CDP"))
+	if result.Status != Failed || result.Err == nil || cdpCalls.Load() != 0 {
+		t.Fatalf("bridge rejection must be terminal, result=%+v cdpCalls=%d", result, cdpCalls.Load())
+	}
+}

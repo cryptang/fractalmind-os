@@ -39,10 +39,11 @@ channels:
 # Only needed when `codex` is not on the gateway's PATH.
 # runtimes:
 #   codexApp: {codex: ~/.local/bin/codex}
-#   # Start DeepSeek Harness Desktop yourself with --remote-debugging-port=9224.
-#   # This runtime submits to the currently active Harness composer over the
-#   # loopback-only DevTools endpoint; Harness has no native durable queue.
-#   deepseekHarness: {cdpEndpoint: http://127.0.0.1:9224}
+#   # Preferred: the DSH FractalBot bridge plugin owns this private Unix socket.
+#   # It queues a followup behind an active turn; no debugging port is needed.
+#   deepseekHarness: {bridgeSocket: ~/.dsh/run/fractalbot.sock}
+#   # Optional compatibility fallback only when the bridge socket is absent:
+#   # deepseekHarness: {bridgeSocket: ~/.dsh/run/fractalbot.sock, cdpEndpoint: http://127.0.0.1:9224}
 
 # ── Agents: who receives messages and schedules ─────────────
 agents:
@@ -57,7 +58,7 @@ agents:
     runtime: claudeDesktop
     channels: [telegram.main]
 
-  # harness:                    # the active DeepSeek Harness Desktop composer
+  # harness:                    # a named DeepSeek Harness Desktop session
   #   workspace: ~/workspace/harness
   #   runtime: deepseekHarness
   #   channels: [telegram.main]
