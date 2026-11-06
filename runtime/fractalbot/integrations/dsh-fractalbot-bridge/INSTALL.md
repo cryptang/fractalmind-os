@@ -40,6 +40,8 @@ runtimes:
   deepseekHarness:
     bridgeSocket: ~/.dsh/run/fractalbot.sock
     deliveryTimeoutSeconds: 20
+    # heartbeatRun only; default is 45 minutes after acceptance.
+    completionTimeoutSeconds: 2700
 
 agents:
   burry:

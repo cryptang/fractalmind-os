@@ -108,10 +108,11 @@ func DefaultAdapters(cfg *configv2.Config) map[string]localruntime.Adapter {
 		configv2.RuntimeAntigravity: localruntime.Antigravity{},
 		configv2.RuntimeGeminiApp:   localruntime.GeminiApp{},
 		configv2.RuntimeDeepSeekHarness: localruntime.DeepSeekHarness{
-			BridgeSocket:   cfg.Runtimes.DeepSeekHarness.BridgeSocket,
-			CDPEndpoint:    cfg.Runtimes.DeepSeekHarness.CDPEndpoint,
-			TargetSelector: cfg.Runtimes.DeepSeekHarness.TargetSelector,
-			Timeout:        seconds(cfg.Runtimes.DeepSeekHarness.DeliveryTimeoutSeconds),
+			BridgeSocket:      cfg.Runtimes.DeepSeekHarness.BridgeSocket,
+			CDPEndpoint:       cfg.Runtimes.DeepSeekHarness.CDPEndpoint,
+			TargetSelector:    cfg.Runtimes.DeepSeekHarness.TargetSelector,
+			Timeout:           seconds(cfg.Runtimes.DeepSeekHarness.DeliveryTimeoutSeconds),
+			CompletionTimeout: seconds(cfg.Runtimes.DeepSeekHarness.CompletionTimeoutSeconds),
 		},
 		configv2.RuntimeAgentManager: localruntime.AgentManager{
 			Script: func(t localruntime.Target) string {

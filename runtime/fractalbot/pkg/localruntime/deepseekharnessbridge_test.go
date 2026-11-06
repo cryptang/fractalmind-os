@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -131,5 +132,38 @@ func TestDeepSeekHarnessBridgeRejectDoesNotFallBackToCDP(t *testing.T) {
 	result := d.Deliver(context.Background(), Target{Session: "session-12345678-1234-1234-1234-123456789abc"}, request("do not use CDP"))
 	if result.Status != Failed || result.Err == nil || cdpCalls.Load() != 0 {
 		t.Fatalf("bridge rejection must be terminal, result=%+v cdpCalls=%d", result, cdpCalls.Load())
+	}
+}
+
+func TestDeepSeekHarnessBridgeHeartbeatCompletionUsesSeparateTimeout(t *testing.T) {
+	socket := fakeHarnessBridge(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/deliver":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"accepted": true, "queued": false, "sessionStatus": "idle",
+				"delivery": map[string]any{"status": "pending"},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/deliveries/"):
+			// Keep this longer than the short accept timeout. A heartbeat must
+			// still wait for its own completion timeout after acceptance.
+			time.Sleep(100 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "done", "turn": 12})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	d := DeepSeekHarness{BridgeSocket: socket, Timeout: 40 * time.Millisecond, CompletionTimeout: 500 * time.Millisecond}
+	if got := (DeepSeekHarness{}).completionTimeout(); got != 45*time.Minute {
+		t.Fatalf("default completion timeout: %s", got)
+	}
+	req := request("long scheduled work")
+	req.Mode = HeartbeatRun
+	started := time.Now()
+	result := d.Deliver(context.Background(), Target{Session: "session-12345678-1234-1234-1234-123456789abc"}, req)
+	if result.Status != Completed || result.Err != nil {
+		t.Fatalf("heartbeat completion: %+v", result)
+	}
+	if elapsed := time.Since(started); elapsed < 80*time.Millisecond {
+		t.Fatalf("completion returned before its delayed terminal state: %s", elapsed)
 	}
 }

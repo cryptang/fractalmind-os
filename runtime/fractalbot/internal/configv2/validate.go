@@ -138,7 +138,7 @@ func (c *Config) validate(p Platform) error {
 
 func (c *Config) validateRuntimes(ps *problems) {
 	r := c.Runtimes
-	if r.ClaudeDesktop.DeliveryTimeoutSeconds < 0 || r.CodexApp.DeliveryTimeoutSeconds < 0 || r.Antigravity.DeliveryTimeoutSeconds < 0 || r.GeminiApp.DeliveryTimeoutSeconds < 0 || r.DeepSeekHarness.DeliveryTimeoutSeconds < 0 || r.AgentManager.AssignTimeoutSeconds < 0 {
+	if r.ClaudeDesktop.DeliveryTimeoutSeconds < 0 || r.CodexApp.DeliveryTimeoutSeconds < 0 || r.Antigravity.DeliveryTimeoutSeconds < 0 || r.GeminiApp.DeliveryTimeoutSeconds < 0 || r.DeepSeekHarness.DeliveryTimeoutSeconds < 0 || r.DeepSeekHarness.CompletionTimeoutSeconds < 0 || r.AgentManager.AssignTimeoutSeconds < 0 {
 		ps.add("runtimes: timeouts must not be negative")
 	}
 	if script := r.AgentManager.Script; strings.Contains(script, "..") {

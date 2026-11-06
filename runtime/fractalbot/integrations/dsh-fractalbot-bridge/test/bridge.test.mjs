@@ -87,7 +87,7 @@ test('idle delivery is accepted as a normal text followup and completes with its
     sessionId: 'session-burry', requestId: 'env-idle', content: [{ type: 'text', text: 'new work' }], mode: 'followup',
   })
   bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/start', data: { turn: 8 } })
-  bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/end', data: { turn: 8, reason: { kind: 'completed' } }, time: 42 })
+  bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/end', data: { turn: 8, reason: { kind: 'completed' } }, time: Date.now() })
   const delivery = await request(bridge.socketPath, 'GET', '/v1/deliveries/env-idle')
   assert.equal(delivery.body.status, 'done')
   assert.equal(delivery.body.turn, 8)
@@ -144,4 +144,41 @@ test('stale socket is removed only after its connection probe fails', async t =>
   await bridge.start()
   t.after(async () => { await bridge.close() })
   assert.equal((await lstat(stale)).isSocket(), true)
+})
+
+test('terminal deliveries expire after 24 hours and the in-memory map never exceeds 1000', async t => {
+  const { bridge, agents } = await bridgeFixture(t)
+  agents.set('session-burry', { id: 'session-burry', status: 'idle' })
+  const now = Date.UTC(2026, 10, 6, 12, 0, 0)
+  bridge.now = () => now
+  bridge.deliveries.set('expired', {
+    requestId: 'expired', sessionId: 'session-burry', state: 'done',
+    createdAt: new Date(now - 25 * 60 * 60 * 1000).toISOString(),
+    completedAt: new Date(now - 24 * 60 * 60 * 1000 - 1).toISOString(),
+  })
+  for (let i = 0; i < 1000; i++) {
+    bridge.deliveries.set(`terminal-${i}`, {
+      requestId: `terminal-${i}`, sessionId: 'session-burry', state: 'done',
+      completedAt: new Date(now - 1000 + i).toISOString(),
+    })
+  }
+  const accepted = await request(bridge.socketPath, 'POST', '/v1/deliver', {
+    sessionId: 'session-burry', text: 'bounded delivery', requestId: 'bounded-new', mode: 'followup',
+  })
+  assert.equal(accepted.status, 200)
+  assert.equal(bridge.deliveries.has('expired'), false)
+  assert.equal(bridge.deliveries.has('terminal-0'), false, 'oldest terminal entry is evicted at the capacity cap')
+  assert.equal(bridge.deliveries.has('bounded-new'), true)
+  assert.equal(bridge.deliveries.size, 1000)
+
+  bridge.deliveries.clear()
+  for (let i = 0; i < 1000; i++) {
+    bridge.deliveries.set(`active-${i}`, { requestId: `active-${i}`, sessionId: 'session-burry', state: 'queued' })
+  }
+  const full = await request(bridge.socketPath, 'POST', '/v1/deliver', {
+    sessionId: 'session-burry', text: 'must not grow', requestId: 'over-capacity', mode: 'followup',
+  })
+  assert.equal(full.status, 503)
+  assert.equal(full.body.error, 'delivery_capacity')
+  assert.equal(bridge.deliveries.size, 1000)
 })

@@ -11,6 +11,9 @@ export const inject = ['sessionController']
 const VERSION = '0.1.0'
 const MAX_BODY_BYTES = 256 * 1024
 const MAX_WAIT_MS = 30_000
+const MAX_DELIVERIES = 1000
+const TERMINAL_RETENTION_MS = 24 * 60 * 60 * 1000
+const CLEANUP_INTERVAL_MS = 60 * 60 * 1000
 const instances = globalThis[Symbol.for('yubing.dsh.fractalbot-bridge.instances')]
   ?? (globalThis[Symbol.for('yubing.dsh.fractalbot-bridge.instances')] = new Map())
 
@@ -119,16 +122,18 @@ function statusOf(agent, fallback = 'idle') {
  * request-id deduplication; agent/session events provide turn observation.
  */
 export class FractalBotBridge {
-  constructor({ ctx, controller, home = socketHome(), dshVersion = process.versions.electron || 'unknown' }) {
+  constructor({ ctx, controller, home = socketHome(), dshVersion = process.versions.electron || 'unknown', now = () => Date.now() }) {
     this.ctx = ctx
     this.controller = controller
     this.home = resolve(home)
     this.socketPath = join(this.home, 'run', 'fractalbot.sock')
     this.dshVersion = dshVersion
+    this.now = now
     this.server = undefined
     this.started = false
     this.ownsSocket = false
     this.connections = new Set()
+    this.cleanupTimer = undefined
     this.deliveries = new Map()
     this.statuses = new Map()
     this.lastTurnEndedAt = new Map()
@@ -174,6 +179,8 @@ export class FractalBotBridge {
     this.ownsSocket = true
     this.started = true
     instances.set(this.socketPath, this)
+    this.cleanupTimer = setInterval(() => this.pruneDeliveries(), CLEANUP_INTERVAL_MS)
+    this.cleanupTimer.unref?.()
     this.ctx.logger?.info?.(`FractalBot bridge listening on ${this.socketPath}`)
   }
 
@@ -202,6 +209,8 @@ export class FractalBotBridge {
     const server = this.server
     this.server = undefined
     this.started = false
+    if (this.cleanupTimer !== undefined) clearInterval(this.cleanupTimer)
+    this.cleanupTimer = undefined
     if (instances.get(this.socketPath) === this) instances.delete(this.socketPath)
     if (server !== undefined) {
       // A waiting /deliveries request must not delay DSH shutdown for its
@@ -328,12 +337,16 @@ export class FractalBotBridge {
     if (mode !== 'followup' && mode !== 'steer') {
       throw new BridgeError(400, 'invalid_mode', 'mode must be followup or steer')
     }
+    this.pruneDeliveries()
     const existing = this.deliveries.get(requestId)
     if (existing !== undefined) {
       if (existing.sessionId !== sessionId || existing.text !== prompt || existing.mode !== mode) {
         throw new BridgeError(409, 'request_id_conflict', 'requestId was already used for another delivery')
       }
       return this.accepted(existing)
+    }
+    if (this.deliveries.size >= MAX_DELIVERIES) {
+      throw new BridgeError(503, 'delivery_capacity', 'too many active bridge deliveries')
     }
     const before = await this.session(sessionId)
     if (!before.exists) throw new BridgeError(404, 'session_not_found', 'target session does not exist')
@@ -379,6 +392,7 @@ export class FractalBotBridge {
 
   async delivery(requestId, wait) {
     text(requestId, 'requestId')
+    this.pruneDeliveries()
     const initial = this.deliveries.get(requestId)
     if (initial === undefined) throw new BridgeError(404, 'delivery_not_found', 'delivery requestId is unknown')
     const timeout = waitDuration(wait)
@@ -417,10 +431,42 @@ export class FractalBotBridge {
     for (const delivery of this.deliveries.values()) delivery.version = this.version
     for (const waiter of [...this.waiters]) waiter()
   }
+
+  // Completed delivery records retain their requestId only long enough for
+  // idempotent retries and heartbeat polling. Never evict queued/running
+  // work; when all 1000 slots are active, reject the new delivery so the
+  // caller can notify its sender rather than silently forgetting it.
+  pruneDeliveries() {
+    const cutoff = this.now() - TERMINAL_RETENTION_MS
+    let removed = false
+    for (const [requestId, delivery] of this.deliveries) {
+      if (terminal(delivery.state) && terminalAt(delivery) <= cutoff) {
+        this.deliveries.delete(requestId)
+        removed = true
+      }
+    }
+    if (this.deliveries.size >= MAX_DELIVERIES) {
+      const completed = [...this.deliveries]
+        .filter(([, delivery]) => terminal(delivery.state))
+        .sort(([, left], [, right]) => terminalAt(left) - terminalAt(right))
+      for (const [requestId] of completed) {
+        if (this.deliveries.size < MAX_DELIVERIES) break
+        this.deliveries.delete(requestId)
+        removed = true
+      }
+    }
+    if (removed) this.publish()
+    return this.deliveries.size < MAX_DELIVERIES
+  }
 }
 
 function terminal(state) {
   return state === 'done' || state === 'failed'
+}
+
+function terminalAt(delivery) {
+  const at = Date.parse(delivery.completedAt || delivery.createdAt || '')
+  return Number.isFinite(at) ? at : Number.NEGATIVE_INFINITY
 }
 
 function waitDuration(raw) {

@@ -242,6 +242,9 @@ type DeepSeekHarnessRuntime struct {
 	// TargetSelector optionally matches the DeepSeek Harness page title or URL.
 	TargetSelector         string `yaml:"targetSelector,omitempty"`
 	DeliveryTimeoutSeconds int    `yaml:"deliveryTimeoutSeconds,omitempty"`
+	// CompletionTimeoutSeconds bounds a bridge-backed heartbeatRun after DSH
+	// accepted it. Zero uses the 45-minute runtime default.
+	CompletionTimeoutSeconds int `yaml:"completionTimeoutSeconds,omitempty"`
 }
 
 // AgentManagerRuntime assigns to tmux agents through agent-manager.

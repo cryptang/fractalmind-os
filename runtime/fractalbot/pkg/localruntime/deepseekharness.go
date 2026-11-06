@@ -15,7 +15,10 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const defaultDeepSeekHarnessDeliveryTimeout = 20 * time.Second
+const (
+	defaultDeepSeekHarnessDeliveryTimeout   = 20 * time.Second
+	defaultDeepSeekHarnessCompletionTimeout = 45 * time.Minute
+)
 
 // Leave time for the configured CDP compatibility fallback after proving the
 // private bridge is unavailable. The bridge retry loop is bounded even when a
@@ -33,6 +36,9 @@ type DeepSeekHarness struct {
 	CDPEndpoint    string
 	TargetSelector string
 	Timeout        time.Duration
+	// CompletionTimeout bounds heartbeatRun after the bridge accepted a
+	// delivery. It deliberately does not share the short accept timeout.
+	CompletionTimeout time.Duration
 
 	httpClient       *http.Client
 	bridgeHTTPClient *http.Client
@@ -59,15 +65,17 @@ func (d DeepSeekHarness) Deliver(ctx context.Context, target Target, req Request
 	if sessionID == "" {
 		return failed(req, errors.New("deepseekHarness target session is required"))
 	}
-	ctx, cancel := context.WithTimeout(ctx, d.deliveryTimeout())
-	defer cancel()
+	acceptCtx, acceptCancel := context.WithTimeout(ctx, d.deliveryTimeout())
+	defer acceptCancel()
 	if strings.TrimSpace(d.BridgeSocket) != "" {
-		bridgeCtx, bridgeCancel := context.WithTimeout(ctx, d.bridgeRetryWindow())
+		bridgeCtx, bridgeCancel := context.WithTimeout(acceptCtx, d.bridgeRetryWindow())
 		accepted, err := d.bridgeDeliver(bridgeCtx, target, req)
 		bridgeCancel()
 		if err == nil {
 			if req.Mode == HeartbeatRun {
-				accepted, err = d.bridgeWaitForCompletion(ctx, req.Envelope.ID)
+				completionCtx, completionCancel := context.WithTimeout(ctx, d.completionTimeout())
+				defer completionCancel()
+				accepted, err = d.bridgeWaitForCompletion(completionCtx, req.Envelope.ID)
 				if err != nil {
 					return Result{Status: Failed, EnvelopeID: req.Envelope.ID, Location: bridgeLocation(req.Envelope.ID, accepted.Delivery.Turn), Err: err}
 				}
@@ -87,7 +95,7 @@ func (d DeepSeekHarness) Deliver(ctx context.Context, target Target, req Request
 	if req.Mode == HeartbeatRun {
 		return failed(req, errors.New("deepseekHarness CDP fallback cannot wait for completion"))
 	}
-	return d.deliverCDP(ctx, target, req)
+	return d.deliverCDP(acceptCtx, target, req)
 }
 
 func bridgeLocation(requestID string, turn *int) string {
@@ -148,6 +156,13 @@ func (d DeepSeekHarness) deliveryTimeout() time.Duration {
 		return d.Timeout
 	}
 	return defaultDeepSeekHarnessDeliveryTimeout
+}
+
+func (d DeepSeekHarness) completionTimeout() time.Duration {
+	if d.CompletionTimeout > 0 {
+		return d.CompletionTimeout
+	}
+	return defaultDeepSeekHarnessCompletionTimeout
 }
 
 func (d DeepSeekHarness) bridgeRetryWindow() time.Duration {

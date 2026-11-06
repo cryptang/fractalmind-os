@@ -238,6 +238,11 @@ agents:
 	if got := cfg.Runtimes.DeepSeekHarness.BridgeSocket; got != filepath.Join(f.home, ".dsh", "run", "fractalbot.sock") {
 		t.Fatalf("bridge socket: %q", got)
 	}
+	withCompletion := strings.Replace(withBridge, "bridgeSocket: ~/.dsh/run/fractalbot.sock", "bridgeSocket: ~/.dsh/run/fractalbot.sock\n    completionTimeoutSeconds: 2700", 1)
+	cfg, err = Parse([]byte(withCompletion), f.platform)
+	if err != nil || cfg.Runtimes.DeepSeekHarness.CompletionTimeoutSeconds != 2700 {
+		t.Fatalf("completion timeout: %d %v", cfg.Runtimes.DeepSeekHarness.CompletionTimeoutSeconds, err)
+	}
 	missingTransport := strings.Replace(withHarness, "    cdpEndpoint: http://127.0.0.1:9224\n", "", 1)
 	if _, err := Parse([]byte(missingTransport), f.platform); err == nil || !strings.Contains(err.Error(), "bridgeSocket or cdpEndpoint") {
 		t.Fatalf("missing DSH transport: %v", err)
