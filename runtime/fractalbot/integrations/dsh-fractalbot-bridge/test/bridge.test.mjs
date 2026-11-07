@@ -14,7 +14,7 @@ function fixture() {
   const controller = {
     prompts: [],
     async inspect(sessionId) {
-      if (sessionId !== 'session-burry') {
+      if (!['session-burry', 'session-xin-assistant'].includes(sessionId)) {
         const error = new Error('session not found')
         error.code = 'session/not-found'
         throw error
@@ -77,6 +77,26 @@ test('host socket is private and reports health', async t => {
   assert.equal(socket.isSocket(), true)
   const reply = await request(bridge.socketPath, 'GET', '/v1/health')
   assert.deepEqual(reply, { status: 200, body: { ok: true, version: '0.1.0', dshVersion: 'test' } })
+})
+
+test('health and session checks cover two configured targets without delivering a prompt', async t => {
+  const { bridge, controller, agents } = await bridgeFixture(t)
+  const targets = [
+    { id: 'session-burry', status: 'idle' },
+    { id: 'session-xin-assistant', status: 'running' },
+  ]
+  for (const target of targets) agents.set(target.id, target)
+
+  const health = await request(bridge.socketPath, 'GET', '/v1/health')
+  assert.equal(health.status, 200)
+  assert.equal(health.body.ok, true)
+  for (const target of targets) {
+    const session = await request(bridge.socketPath, 'GET', `/v1/sessions/${target.id}`)
+    assert.equal(session.status, 200)
+    assert.equal(session.body.exists, true)
+    assert.equal(session.body.status, target.status)
+  }
+  assert.equal(controller.prompts.length, 0, 'health/session inspection must not enqueue a user prompt')
 })
 
 test('idle delivery is accepted as a normal text followup and completes with its turn', async t => {

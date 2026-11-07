@@ -15,6 +15,27 @@ mkdir -p ~/.dsh/local-plugins
 ln -s /absolute/path/to/fractalmind-os/runtime/fractalbot/integrations/dsh-fractalbot-bridge ~/.dsh/local-plugins/dsh-fractalbot-bridge
 cd ~/.dsh/profiles/desktop
 pnpm add --save 'link:../../local-plugins/dsh-fractalbot-bridge'
+pnpm install --offline --frozen-lockfile
+```
+
+The `pnpm add` step is required: do not add only a `node_modules` symlink or
+edit `package.json` by hand. Desktop loads the profile's locked dependency
+graph. A symlink which is missing from `pnpm-lock.yaml` can look installed but
+will not be loaded by the Desktop host. Before restarting, verify all three
+parts of the installation (manifest, root lockfile importer, and Node
+resolution):
+
+```sh
+node /absolute/path/to/fractalmind-os/runtime/fractalbot/integrations/dsh-fractalbot-bridge/bin/verify-profile-install.mjs ~/.dsh/profiles/desktop
+```
+
+It must print three `PASS` lines. If a profile is managed with DSH's bundled
+pnpm rather than a shell `pnpm`, run the same commands with:
+
+```sh
+dsh_pnpm='/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.mjs'
+node "$dsh_pnpm" --dir ~/.dsh/profiles/desktop install --offline --lockfile-only
+node "$dsh_pnpm" --dir ~/.dsh/profiles/desktop install --offline --frozen-lockfile
 ```
 
 Add this exact entry to `~/.dsh/profiles/desktop/cordis.patch.yml` (as a new

@@ -8,6 +8,7 @@
     ".": "./lib/index.js"
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "verify-profile-install": "node bin/verify-profile-install.mjs"
   }
 }
