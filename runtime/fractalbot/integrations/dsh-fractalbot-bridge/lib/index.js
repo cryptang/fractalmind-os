@@ -374,6 +374,11 @@ export class FractalBotBridge {
         send(response, 200, await this.deliver(await readJSON(request)))
         return
       }
+      const cancelMatch = request.method === 'POST' && /^\/v1\/sessions\/([^/]+)\/cancel$/.exec(url.pathname)
+      if (cancelMatch) {
+        send(response, 200, this.cancel(decodeURIComponent(cancelMatch[1])))
+        return
+      }
       if (request.method === 'GET' && url.pathname.startsWith('/v1/sessions/')) {
         const sessionId = decodeURIComponent(url.pathname.slice('/v1/sessions/'.length))
         send(response, 200, await this.session(sessionId))
@@ -389,6 +394,23 @@ export class FractalBotBridge {
       const output = errorBody(error)
       this.ctx.logger?.warn?.(`FractalBot bridge request failed: ${error instanceof Error ? error.message : 'unknown error'}`)
       send(response, output.status, output.body)
+    }
+  }
+
+  cancel(sessionId) {
+    text(sessionId, 'sessionId')
+    if (!this.controller || typeof this.controller.cancel !== 'function') {
+      throw new BridgeError(503, 'cancel_unavailable', 'DSH session cancellation is temporarily unavailable')
+    }
+    try {
+      const result = this.controller.cancel({ sessionId })
+      if (result?.accepted !== true) throw new Error('DSH did not accept cancellation')
+      return { accepted: true }
+    } catch (error) {
+      if (error?.code === 'session/not-found' || /not found/i.test(String(error?.message))) {
+        throw new BridgeError(404, 'session_not_found', 'target session does not exist')
+      }
+      throw new BridgeError(503, 'cancel_unavailable', 'DSH session cancellation is temporarily unavailable')
     }
   }
 

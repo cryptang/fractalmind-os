@@ -24,9 +24,14 @@ function fixture() {
   const controller = {
     prompts: [],
     signals: [],
+    cancels: [],
     async prompt(request, signal) {
       this.prompts.push(request)
       this.signals.push(signal)
+      return { accepted: true }
+    },
+    cancel(request) {
+      this.cancels.push(request)
       return { accepted: true }
     },
   }
@@ -105,6 +110,17 @@ test('health and session checks cover two configured targets without delivering 
     assert.equal(session.body.status, target.status)
   }
   assert.equal(controller.prompts.length, 0, 'health/session inspection must not enqueue a user prompt')
+})
+
+test('local session cancellation keeps bridge inspection and delivery separate', async t => {
+  const { bridge, controller, agents } = await bridgeFixture(t)
+  agents.set('session-burry', { id: 'session-burry', status: 'running' })
+
+  const reply = await request(bridge.socketPath, 'POST', '/v1/sessions/session-burry/cancel')
+
+  assert.deepEqual(reply, { status: 200, body: { accepted: true } })
+  assert.deepEqual(controller.cancels, [{ sessionId: 'session-burry' }])
+  assert.equal(controller.prompts.length, 0, 'cancellation must not submit a replacement prompt')
 })
 
 test('idle delivery is accepted as a normal text followup and completes with its turn', async t => {
