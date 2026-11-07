@@ -52,6 +52,18 @@ Restart DeepSeek Harness Desktop. It creates no remote-debugging port. For a
 separate headless profile, make the same dependency and patch entry under that
 profile; its own `DSH_HOME` gets a separate socket.
 
+After every Desktop cold start, test the listener rather than merely checking
+that a socket filename exists:
+
+```sh
+curl --fail --unix-socket ~/.dsh/run/fractalbot.sock http://localhost/v1/health
+cat ~/.dsh/run/fractalbot-bridge.status.json
+```
+
+The status record is `0600`. `state: "listening"` means the plugin completed
+its startup; `state: "failed"` includes the bounded local startup error and a
+stale `fractalbot.sock` is removed before that failure is recorded.
+
 ## FractalBot configuration
 
 Use the bridge socket as the runtime transport:

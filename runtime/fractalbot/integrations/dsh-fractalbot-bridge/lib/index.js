@@ -1,12 +1,12 @@
 import http from 'node:http'
 import net from 'node:net'
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, chmod, unlink } from 'node:fs/promises'
+import { lstat, mkdir, chmod, rename, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
 export const name = '@yubing/dsh-fractalbot-bridge'
-export const inject = ['sessionController']
+export const inject = ['sessionController', 'sessionQuery']
 
 const VERSION = '0.1.0'
 const MAX_BODY_BYTES = 256 * 1024
@@ -143,14 +143,17 @@ function errorText(error) {
 /**
  * A host-scoped bridge. It talks only to DSH public host services: the
  * session controller handles resume, correct user-message attribution, and
- * request-id deduplication; agent/session events provide turn observation.
+ * request-id deduplication. Session Query is the public read-only existence
+ * check; current DSH Session Controller deliberately has no inspect() API.
  */
 export class FractalBotBridge {
-  constructor({ ctx, controller, home = socketHome(), dshVersion = process.versions.electron || 'unknown', now = () => Date.now() }) {
+  constructor({ ctx, controller, sessionQuery, home = socketHome(), dshVersion = process.versions.electron || 'unknown', now = () => Date.now() }) {
     this.ctx = ctx
     this.controller = controller
+    this.sessionQuery = sessionQuery
     this.home = resolve(home)
     this.socketPath = join(this.home, 'run', 'fractalbot.sock')
+    this.statusPath = join(this.home, 'run', 'fractalbot-bridge.status.json')
     this.dshVersion = dshVersion
     this.now = now
     this.server = undefined
@@ -173,9 +176,6 @@ export class FractalBotBridge {
 
   async start() {
     if (this.started) return
-    if (!this.controller || typeof this.controller.prompt !== 'function' || typeof this.controller.inspect !== 'function') {
-      throw new Error('FractalBot bridge requires DSH sessionController')
-    }
     const owner = instances.get(this.socketPath)
     if (owner !== undefined && owner !== this) {
       throw new Error(`a FractalBot bridge is already mounted for ${this.home}`)
@@ -183,35 +183,70 @@ export class FractalBotBridge {
     const runDir = dirname(this.socketPath)
     await mkdir(runDir, { recursive: true, mode: 0o700 })
     await chmod(runDir, 0o700)
-    await this.removeStaleSocket()
-    const server = http.createServer((request, response) => {
-      void this.handle(request, response)
-    })
-    server.on('connection', socket => {
-      this.connections.add(socket)
-      socket.once('close', () => this.connections.delete(socket))
-    })
-    server.on('clientError', (_error, socket) => socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'))
-    await new Promise((resolveListen, rejectListen) => {
-      server.once('error', rejectListen)
-      server.listen({ path: this.socketPath, exclusive: true }, () => {
-        server.removeListener('error', rejectListen)
-        resolveListen()
-      })
-    })
     try {
-      await chmod(this.socketPath, 0o600)
+      // Clear an old host's node before checking later dependencies. Otherwise
+      // a failed cold start leaves a misleading socket that only refuses.
+      await this.removeStaleSocket()
+      if (!this.controller || typeof this.controller.prompt !== 'function') {
+        throw new Error('FractalBot bridge requires DSH sessionController.prompt()')
+      }
+      if (!this.sessionQuery || typeof this.sessionQuery.observeSession !== 'function') {
+        throw new Error('FractalBot bridge requires DSH sessionQuery.observeSession()')
+      }
+      const server = http.createServer((request, response) => {
+        void this.handle(request, response)
+      })
+      server.on('connection', socket => {
+        this.connections.add(socket)
+        socket.once('close', () => this.connections.delete(socket))
+      })
+      server.on('clientError', (_error, socket) => socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'))
+      await new Promise((resolveListen, rejectListen) => {
+        server.once('error', rejectListen)
+        server.listen({ path: this.socketPath, exclusive: true }, () => {
+          server.removeListener('error', rejectListen)
+          resolveListen()
+        })
+      })
+      try {
+        await chmod(this.socketPath, 0o600)
+      } catch (error) {
+        await new Promise(resolveClose => server.close(resolveClose))
+        throw error
+      }
+      this.server = server
+      this.ownsSocket = true
+      this.started = true
+      instances.set(this.socketPath, this)
+      this.cleanupTimer = setInterval(() => this.pruneDeliveries(), CLEANUP_INTERVAL_MS)
+      this.cleanupTimer.unref?.()
+      await this.writeStatus('listening')
+      this.ctx.logger?.info?.(`FractalBot bridge listening on ${this.socketPath}`)
     } catch (error) {
-      await new Promise(resolveClose => server.close(resolveClose))
+      await this.writeStatus('failed', error)
       throw error
     }
-    this.server = server
-    this.ownsSocket = true
-    this.started = true
-    instances.set(this.socketPath, this)
-    this.cleanupTimer = setInterval(() => this.pruneDeliveries(), CLEANUP_INTERVAL_MS)
-    this.cleanupTimer.unref?.()
-    this.ctx.logger?.info?.(`FractalBot bridge listening on ${this.socketPath}`)
+  }
+
+  async writeStatus(state, error) {
+    const body = {
+      ok: state === 'listening',
+      state,
+      at: new Date().toISOString(),
+      pid: process.pid,
+      version: VERSION,
+      socketPath: this.socketPath,
+      ...(error === undefined ? {} : { error: errorText(error).slice(0, 512) }),
+    }
+    const temporary = `${this.statusPath}.${process.pid}.${randomUUID()}.tmp`
+    try {
+      await writeFile(temporary, `${JSON.stringify(body)}\n`, { mode: 0o600 })
+      await rename(temporary, this.statusPath)
+      await chmod(this.statusPath, 0o600)
+    } catch (statusError) {
+      try { await unlink(temporary) } catch {}
+      this.ctx.logger?.warn?.(`FractalBot bridge could not write runtime status: ${errorText(statusError)}`)
+    }
   }
 
   async removeStaleSocket() {
@@ -257,6 +292,7 @@ export class FractalBotBridge {
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error
     }
+    await this.writeStatus('stopped')
   }
 
   observeAgentStatus(agent, status) {
@@ -358,13 +394,17 @@ export class FractalBotBridge {
 
   async session(sessionId) {
     text(sessionId, 'sessionId')
+    let observation
     try {
-      await this.controller.inspect(sessionId, new AbortController().signal)
+      observation = await this.sessionQuery.observeSession(sessionId, { projectionMode: 'none' })
     } catch (error) {
-      if (error?.code === 'session/not-found' || /not found/i.test(String(error?.message))) {
+      if (error?.code === 'SESSION_QUERY_SESSION_NOT_FOUND' || error?.code === 'session/not-found' || /not found/i.test(String(error?.message))) {
         return { exists: false, live: false, status: 'idle' }
       }
       throw new BridgeError(503, 'session_unavailable', 'session state is temporarily unavailable')
+    } finally {
+      if (typeof observation?.[Symbol.asyncDispose] === 'function') await observation[Symbol.asyncDispose]()
+      else observation?.[Symbol.dispose]?.()
     }
     // Cordis exposes injected services through ctx.get(); desktop also
     // supplies ctx.agents. Prefer the public lookup so this host plugin works
@@ -390,10 +430,9 @@ export class FractalBotBridge {
 
   async observePersistence(sessionId, status) {
     const observed = this.observedSequences.get(sessionId)
-    // sessionController.inspect() returns the in-memory Session snapshot while
-    // a session is attached. That is deliberately not used here: it cannot
-    // reveal a stopped writer. readFrom() is the public persistence service's
-    // detached physical-log read and remains non-mutating.
+    // Session Query only proves existence. readFrom() is the public
+    // persistence service's detached physical-log read and remains
+    // non-mutating, which is required to detect a stopped writer.
     const persistence = this.ctx.get?.('sessionPersistence') ?? this.ctx.sessionPersistence
     if (observed === undefined || typeof persistence?.readFrom !== 'function') return
     const abort = new AbortController()
@@ -653,7 +692,11 @@ function waitDuration(raw) {
 }
 
 export function apply(ctx) {
-  const bridge = new FractalBotBridge({ ctx, controller: ctx.get('sessionController') })
+  const bridge = new FractalBotBridge({
+    ctx,
+    controller: ctx.get('sessionController'),
+    sessionQuery: ctx.get('sessionQuery'),
+  })
   const stopSessionEvents = ctx.on('session/event', (session, event) => bridge.observeSessionEvent(session, event))
   const stopSessionDisposed = ctx.on('session/disposed', session => bridge.forgetSession(session))
   const stopAgentStatus = ctx.on('agent/status', ({ agent, status }) => bridge.observeAgentStatus(agent, status))

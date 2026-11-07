@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import net from 'node:net'
-import { lstat, stat } from 'node:fs/promises'
+import { lstat, readFile, stat } from 'node:fs/promises'
 import { test } from 'node:test'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -11,18 +11,22 @@ import { FractalBotBridge } from '../lib/index.js'
 function fixture() {
   const agents = new Map()
   const services = new Map([['agents', agents]])
-  const controller = {
-    prompts: [],
-    async inspect(sessionId) {
+  const sessionQuery = {
+    async observeSession(sessionId) {
       if (!['session-burry', 'session-xin-assistant'].includes(sessionId)) {
         const error = new Error('session not found')
-        error.code = 'session/not-found'
+        error.code = 'SESSION_QUERY_SESSION_NOT_FOUND'
         throw error
       }
-      return { meta: { id: sessionId } }
+      return { [Symbol.dispose]() {} }
     },
-    async prompt(request) {
+  }
+  const controller = {
+    prompts: [],
+    signals: [],
+    async prompt(request, signal) {
       this.prompts.push(request)
+      this.signals.push(signal)
       return { accepted: true }
     },
   }
@@ -32,7 +36,7 @@ function fixture() {
     logger: { info() {}, warn() {} },
   }
   return {
-    ctx, controller, agents,
+    ctx, controller, sessionQuery, agents,
     setPersistence: persistence => services.set('sessionPersistence', persistence),
     setSessions: sessions => services.set('sessions', sessions),
   }
@@ -57,12 +61,12 @@ async function request(socketPath, method, path, body) {
 }
 
 async function bridgeFixture(t) {
-  const { ctx, controller, agents, setPersistence, setSessions } = fixture()
+  const { ctx, controller, sessionQuery, agents, setPersistence, setSessions } = fixture()
   const home = await new Promise((resolveHome, rejectHome) => {
     const prefix = join(tmpdir(), 'dsh-fractalbot-bridge-')
     import('node:fs/promises').then(({ mkdtemp }) => mkdtemp(prefix).then(resolveHome, rejectHome), rejectHome)
   })
-  const bridge = new FractalBotBridge({ ctx, controller, home, dshVersion: 'test' })
+  const bridge = new FractalBotBridge({ ctx, controller, sessionQuery, home, dshVersion: 'test' })
   await bridge.start()
   t.after(async () => { await bridge.close() })
   return { bridge, controller, agents, setPersistence, setSessions }
@@ -75,6 +79,10 @@ test('host socket is private and reports health', async t => {
   assert.equal(directory.mode & 0o777, 0o700)
   assert.equal(socket.mode & 0o777, 0o600)
   assert.equal(socket.isSocket(), true)
+  const status = JSON.parse(await readFile(bridge.statusPath, 'utf8'))
+  assert.equal(status.ok, true)
+  assert.equal(status.state, 'listening')
+  assert.equal((await stat(bridge.statusPath)).mode & 0o777, 0o600)
   const reply = await request(bridge.socketPath, 'GET', '/v1/health')
   assert.deepEqual(reply, { status: 200, body: { ok: true, version: '0.1.0', dshVersion: 'test' } })
 })
@@ -112,6 +120,7 @@ test('idle delivery is accepted as a normal text followup and completes with its
   assert.deepEqual(controller.prompts[0], {
     sessionId: 'session-burry', requestId: 'env-idle', content: [{ type: 'text', text: 'new work' }], mode: 'followup',
   })
+  assert.ok(controller.signals[0] instanceof AbortSignal)
   bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/start', data: { turn: 8 } })
   bridge.observeSessionEvent({ id: 'session-burry' }, { type: 'turn/end', data: { turn: 8, reason: { kind: 'completed' } }, time: Date.now() })
   const delivery = await request(bridge.socketPath, 'GET', '/v1/deliveries/env-idle')
@@ -269,10 +278,31 @@ test('stale socket is removed only after its connection probe fails', async t =>
   const listener = net.createServer()
   await new Promise((resolveListen, rejectListen) => listener.listen(stale, resolveListen).once('error', rejectListen))
   await new Promise(resolveClose => listener.close(resolveClose))
-  const bridge = new FractalBotBridge({ ctx, controller, home })
+  const bridge = new FractalBotBridge({ ctx, controller, sessionQuery: { async observeSession() { return { [Symbol.dispose]() {} } } }, home })
   await bridge.start()
   t.after(async () => { await bridge.close() })
   assert.equal((await lstat(stale)).isSocket(), true)
+})
+
+test('failed startup clears a stale socket and records an observable runtime failure', async t => {
+  const { ctx, controller } = fixture()
+  const home = await new Promise((resolveHome, rejectHome) => {
+    import('node:fs/promises').then(({ mkdtemp, mkdir }) => mkdtemp(join(tmpdir(), 'dsh-fractalbot-failed-start-')).then(async value => {
+      await mkdir(join(value, 'run'), { mode: 0o700 })
+      resolveHome(value)
+    }, rejectHome), rejectHome)
+  })
+  const stale = join(home, 'run', 'fractalbot.sock')
+  const listener = net.createServer()
+  await new Promise((resolveListen, rejectListen) => listener.listen(stale, resolveListen).once('error', rejectListen))
+  await new Promise(resolveClose => listener.close(resolveClose))
+  const bridge = new FractalBotBridge({ ctx, controller, home })
+  await assert.rejects(bridge.start(), /sessionQuery\.observeSession/)
+  await assert.rejects(lstat(stale), error => error?.code === 'ENOENT')
+  const status = JSON.parse(await readFile(bridge.statusPath, 'utf8'))
+  assert.deepEqual({ ok: status.ok, state: status.state }, { ok: false, state: 'failed' })
+  assert.match(status.error, /sessionQuery\.observeSession/)
+  assert.equal((await stat(bridge.statusPath)).mode & 0o777, 0o600)
 })
 
 test('terminal deliveries expire after 24 hours and the in-memory map never exceeds 1000', async t => {
