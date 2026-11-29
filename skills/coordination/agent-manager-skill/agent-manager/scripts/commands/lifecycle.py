@@ -1,4 +1,5 @@
 from __future__ import annotations
+from pathlib import Path
 from typing import Any, Callable, Optional, Tuple
 
 from tmux_helper import session_name_for_agent
@@ -167,16 +168,33 @@ def preempt_main_delivery(deps: Any, *, agent_id: str, launcher: str, message: s
 
 
 def uses_native_enter(launcher: str) -> bool:
-    """Cursor, Grok, and Codex need a real Enter key; a pasted newline does not submit.
+    """Cursor, Grok, Codex, Antigravity and the DSH bridge need a real Enter key to submit.
 
     These TUIs turn tmux paste-buffer payloads into composer paste chips. The
     send_keys newline fallback then looks successful (the chip UI changed)
     without submitting the turn. Cursor Agent has the same native-Enter
     requirement as Codex/Grok: a pasted newline stays in the composer until
-    a real keypress Enter submits.
+    a real keypress Enter submits. The DSH bridge holds bracketed multi-line
+    pastes until a native Enter, so a pasted newline must not be mistaken for
+    task submission there either. Antigravity (`agy`) submits every pasted
+    newline as its own turn unless the paste is bracketed, which send_keys
+    only does on the native-Enter path.
     """
     lowered = (launcher or '').lower()
-    return 'codex' in lowered or 'grok' in lowered or 'cursor' in lowered
+    if Path(lowered).name in {'agy', 'antigravity', 'antigravity-cli'}:
+        return True
+    return (
+        'codex' in lowered
+        or 'grok' in lowered
+        or 'cursor' in lowered
+        or 'dsh_repl.py' in lowered
+        or 'deepseek-harness' in lowered
+    )
+
+
+def default_dsh_state_file(repo_root: Path, agent_id: str) -> Path:
+    """Return the bridge-owned DSH session state location for one worker."""
+    return repo_root / '.claude' / 'state' / 'agent-manager' / 'dsh' / f'{agent_id}.json'
 
 
 def complete_grok_send_now(
@@ -329,6 +347,7 @@ def cmd_start(args, *, deps: Any):
     build_start_command = deps.build_start_command
     write_system_prompt_file = deps.write_system_prompt_file
     write_start_command_script = deps.write_start_command_script
+    remove_start_command_script = deps.remove_start_command_script
     start_session_with_layout = deps.start_session_with_layout
     start_session = deps.start_session
     wait_for_prompt = deps.wait_for_prompt
@@ -427,8 +446,15 @@ def cmd_start(args, *, deps: Any):
     launcher_args = list(agent_config.get('launcher_args', []) or [])
 
     provider_key = get_provider_key(launcher)
+    if provider_key == 'deepseek-harness' and '--state-file' not in launcher_args:
+        # dsh_repl owns its DSH session id rather than trying to discover the
+        # harness-global session store.  Keep that small state file with the
+        # rest of this workspace's agent-manager runtime data, where a restart
+        # can deterministically resume it.
+        dsh_state = default_dsh_state_file(repo_root, agent_id)
+        launcher_args.extend(['--state-file', str(dsh_state)])
     launcher_exists = getattr(deps, 'launcher_binary_exists', None)
-    if provider_key == 'grok':
+    if provider_key in {'grok', 'antigravity'}:
         exists = True
         if callable(launcher_exists):
             exists = bool(launcher_exists(launcher))
@@ -438,16 +464,17 @@ def cmd_start(args, *, deps: Any):
         if not exists:
             help_fn = getattr(deps, 'missing_launcher_help', None)
             if callable(help_fn):
-                print(help_fn('grok'))
+                print(help_fn(provider_key))
             else:
                 from providers import missing_launcher_help as _missing_launcher_help
-                print(_missing_launcher_help('grok'))
+                print(_missing_launcher_help(provider_key))
             return 1
     did_provider_restore = False
+    restored_session_id = ''
     provider_before_sessions: set[str] = set()
 
     track_provider_session = provider_key in {
-        'droid', 'claude', 'claude-code', 'codex', 'opencode', 'kimi-code', 'grok',
+        'droid', 'claude', 'claude-code', 'codex', 'opencode', 'kimi-code', 'grok', 'antigravity',
     }
     if provider_key == 'droid' and 'exec' in launcher_args:
         track_provider_session = False
@@ -474,6 +501,7 @@ def cmd_start(args, *, deps: Any):
                     stored_session_id,
                 )
                 did_provider_restore = True
+                restored_session_id = stored_session_id
             else:
                 if stored_session_id:
                     print(f"⚠️  Stored {provider_key} sessionId not found for cwd; rediscovering exact owner/cwd rollout")
@@ -498,6 +526,7 @@ def cmd_start(args, *, deps: Any):
                         discovered_session_id,
                     )
                     did_provider_restore = True
+                    restored_session_id = discovered_session_id
                     print(f"✅ Rediscovered {provider_key} session for exact owner/cwd rollout: {discovered_session_id}")
 
     system_prompt = build_system_prompt(agent_config, repo_root=repo_root, skills_dir=skills_dir)
@@ -546,7 +575,12 @@ def cmd_start(args, *, deps: Any):
         and launcher_config_mode == 'cli_config_kv'
         and launcher_config_flag
     )
-    command = build_start_command(working_dir, launcher, launcher_args)
+    command = build_start_command(
+        working_dir,
+        launcher,
+        launcher_args,
+        env_file=str(agent_config.get('env_file') or ''),
+    )
 
     if use_launcher_config:
         for key, value in launcher_config_overrides.items():
@@ -573,6 +607,8 @@ def cmd_start(args, *, deps: Any):
     if len(command) > 6000:
         command_script = write_start_command_script(repo_root, agent_id, command)
         command = shlex.quote(str(command_script))
+    else:
+        remove_start_command_script(repo_root, agent_id)
 
     if mcp_config_json and not did_provider_restore:
         if mcp_config_mode == 'cli_json' and mcp_config_flag:
@@ -659,7 +695,7 @@ def cmd_start(args, *, deps: Any):
 
     if track_provider_session:
         if did_provider_restore:
-            session_id = load_provider_session_id(repo_root, provider_key, agent_id)
+            session_id = restored_session_id or load_provider_session_id(repo_root, provider_key, agent_id)
             if session_id:
                 save_provider_session_id(repo_root, provider_key, agent_id, session_id=session_id, cwd=working_dir)
         else:

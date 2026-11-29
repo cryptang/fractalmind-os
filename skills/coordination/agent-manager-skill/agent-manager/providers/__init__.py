@@ -104,6 +104,20 @@ PROVIDERS: Dict[str, Dict] = {
                 '✻ Forging',
                 '✻ Spelunking',
                 '✻ Thinking',
+                '✻ Churning',
+                '✶ Churning',
+                '· Churning',
+                'Churning…',
+                '✻ Mulling',
+                '✶ Mulling',
+                '✽ Mulling',
+                '✢ Mulling',
+                '· Mulling',
+                'Mulling…',
+                '✻ Perambulating',
+                '✶ Perambulating',
+                '· Perambulating',
+                'Perambulating…',
                 'Forging…',
                 'Spelunking…',
                 'Working…',
@@ -193,6 +207,20 @@ PROVIDERS: Dict[str, Dict] = {
         'runtime': {
             'busy_patterns': [
                 '✻ Thinking',
+                '✻ Churning',
+                '✶ Churning',
+                '· Churning',
+                'Churning…',
+                '✻ Mulling',
+                '✶ Mulling',
+                '✽ Mulling',
+                '✢ Mulling',
+                '· Mulling',
+                'Mulling…',
+                '✻ Perambulating',
+                '✶ Perambulating',
+                '· Perambulating',
+                'Perambulating…',
                 'Thinking...',
                 '⏳ Thinking',
                 '(esc to interrupt',
@@ -478,19 +506,124 @@ PROVIDERS: Dict[str, Dict] = {
             ],
         },
     },
+    'deepseek-harness': {
+        'name': 'DeepSeek Harness',
+        # dsh_repl.py is intentionally line-oriented rather than a TUI.  Keep
+        # the prefix stable so tmux readiness can distinguish it from DSH's
+        # streamed output.
+        'prompt_patterns': ['dsh❯'],
+        'startup_wait': 0,
+        'description': 'DeepSeek Harness headless bridge',
+        'launch_command': 'dsh_repl.py',
+        'system_prompt': {
+            # DSH headless has no system-role CLI flag.  The bridge stores this
+            # text in the first persisted task, once per durable DSH session.
+            'mode': 'cli_append',
+            'flag': '--system-prompt',
+        },
+        'agents_md': {
+            # The headless agent does not promise automatic AGENTS.md loading.
+            # Agent-manager therefore keeps its role/skill bootstrap in the
+            # first persisted task even when the worktree has AGENTS.md.
+            'mode': 'disabled',
+        },
+        'mcp_config': {
+            # DSH profile composition owns MCP.  There is no stable one-shot
+            # JSON flag on the headless CLI.
+            'mode': 'unsupported',
+        },
+        'session_restore': {
+            # The bridge persists DSH's NDJSON session id alongside the
+            # agent-manager runtime state and supplies it on its next run.
+            'mode': 'repl_state',
+        },
+        'runtime': {
+            'busy_patterns': [
+                'DSH busy…',
+                'DSH busy...',
+            ],
+            'blocked_patterns': [
+                'DSH error: approval required',
+                'DSH error: permission',
+                'DSH error: authentication',
+            ],
+            'stuck_after_seconds': 180,
+            'context_left_patterns': [],
+        },
+    },
+    'antigravity': {
+        'name': 'Antigravity CLI',
+        # Google Antigravity CLI (`agy`) is a full-screen TUI. Its idle composer
+        # often shows a placeholder line ("> Auto mode: ...") instead of a bare
+        # `>`, so treat process start + startup_wait as ready, like grok/cursor.
+        'prompt_patterns': [],
+        'startup_wait': 3,
+        'description': 'Google Antigravity CLI (agy)',
+        'launch_command': 'agy',
+        'system_prompt': {
+            # agy has no system-prompt flag. `--prompt-interactive` submits the
+            # text as the first turn of the interactive session, which avoids
+            # the tmux paste fallback (a non-bracketed paste submits each line
+            # as its own turn in agy).
+            'mode': 'cli_append',
+            'flag': '--prompt-interactive',
+        },
+        'agents_md': {
+            # agy loads AGENTS.md / GEMINI.md workspace rules itself.
+            'mode': 'cwd',
+        },
+        'mcp_config': {
+            # MCP servers are managed with `agy mcp`, not a launch-time JSON flag.
+            'mode': 'unsupported',
+        },
+        'session_restore': {
+            'mode': 'cli_optional_arg',
+            'flag': '--conversation',
+        },
+        'runtime': {
+            'busy_patterns': [
+                # Footer while a turn runs (idle footer is "? for shortcuts").
+                'esc to cancel',
+                'Generating...',
+                'Thinking...',
+                'Running command...',
+            ],
+            'blocked_patterns': [
+                # First launch in an untrusted folder.
+                'Do you trust the contents of this project?',
+                'Yes, I trust this folder',
+                # Auth / quota failures named in the agy changelog.
+                'UNAUTHENTICATED',
+                "Your organization's prepaid balance is insufficient",
+                'You have exhausted your quota',
+            ],
+            'stuck_after_seconds': 180,
+            'context_left_patterns': [
+                r'(\d{1,3})%\s*context left',
+            ],
+        },
+    },
 }
+
+
+_ANTIGRAVITY_LAUNCHERS = {'agy', 'antigravity', 'antigravity-cli'}
 
 
 def get_provider_key(launcher: str) -> str:
     """Get provider key based on launcher path/name."""
     launcher_lower = (launcher or "").lower()
 
+    launcher_name = Path(launcher_lower).name
+    if 'deepseek-harness' in launcher_lower or 'dsh' in launcher_name:
+        return 'deepseek-harness'
     if 'cursor' in launcher_lower:
         return 'cursor'
     if Path(launcher_lower).name in {'grok', 'grok-cli', 'grok-build', 'xai-grok-pager'}:
         return 'grok'
     if launcher_lower in {'grok', 'grok-cli', 'grok-build', 'xai-grok-pager'}:
         return 'grok'
+    if Path(launcher_lower).name in _ANTIGRAVITY_LAUNCHERS:
+        return 'antigravity'
     if 'kimi' in launcher_lower:
         return 'kimi-code'
     if 'gemini' in launcher_lower:
@@ -517,6 +650,15 @@ def resolve_launcher_command(launcher: str) -> str:
     launcher = (launcher or "").strip()
     if not launcher:
         return launcher
+
+    launcher_name = Path(launcher).name.lower()
+    if 'deepseek-harness' in launcher.lower() or 'dsh' in launcher_name:
+        # The bridge is shipped with this skill and uses the installed DSH CLI
+        # only for the short-lived headless child process.  Returning a path
+        # keeps start commands independent of a caller's Python PATH. Treat a
+        # configured full path to `dsh` the same way: launching it directly
+        # would run one headless task and exit instead of exposing the REPL.
+        return str(Path(__file__).resolve().with_name('dsh_repl.py'))
 
     # If launcher already looks like a path, don't rewrite it.
     if "/" in launcher or launcher.startswith("."):
@@ -561,6 +703,19 @@ def resolve_launcher_command(launcher: str) -> str:
             if candidate.exists():
                 return str(candidate)
         return "grok"
+
+    if launcher.lower() in _ANTIGRAVITY_LAUNCHERS:
+        candidates = [
+            Path(os.path.expanduser("~")) / ".local" / "bin" / "agy",
+            Path(os.path.expanduser("~")) / "bin" / "agy",
+            Path("/opt/homebrew/bin/agy"),
+            Path("/usr/local/bin/agy"),
+            Path("/usr/bin/agy"),
+        ]
+        for candidate in candidates:
+            if candidate.exists():
+                return str(candidate)
+        return "agy"
 
     if launcher.lower() == "opencode":
         candidate = Path(os.path.expanduser("~")) / ".opencode" / "bin" / "opencode"
@@ -616,6 +771,13 @@ def missing_launcher_help(provider_key: str) -> str:
             "   Install: curl -fsSL https://x.ai/cli/install.sh | bash\n"
             "   Authenticate with `grok login` (or a shell env such as XAI_API_KEY).\n"
             "   Do not put API keys in launcher_args or agent YAML."
+        )
+    if provider_key == "antigravity":
+        return (
+            "❌ Antigravity CLI (agy) not found.\n"
+            "   Install the Google Antigravity CLI so `agy` is on PATH or in ~/.local/bin.\n"
+            "   Sign in by running `agy` once interactively (Google account).\n"
+            "   Do not put API keys or tokens in launcher_args or agent YAML."
         )
     return f"❌ Launcher not found for provider '{provider_key}'"
 

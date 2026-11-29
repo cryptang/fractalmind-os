@@ -61,8 +61,8 @@ export { HostApi, CONTROLLABLE_RUNTIMES, HostInviteBcs, HostMembershipBcs, Manag
   HostIndexBcs, AuthorityBindingBcs, HostJoinIntentBcs, createHostInviteMaterial,
   encodeHostInviteCode, parseHostInviteCode } from './host.js';
 export type { ManagedRuntime } from './host.js';
-export { IdentityApi, IdentityRegistryBcs, RecoveryLocationBcs, HumanIdentityBcs, DeviceGrantBcs, RecoveryRecordBcs, DevicePairingRequestBcs, DEVICE_ACTIONS } from './identity.js';
-export type { DeviceAction } from './identity.js';
+export { IdentityApi, IdentityRegistryBcs, RecoveryLocationBcs, HumanIdentityBcs, DeviceGrantBcs, RecoveryRecordBcs, DevicePairingRequestBcs, AgentOperatorKeyBcs, AgentOperatorBcs, DEVICE_ACTIONS, pairingFingerprint, pairingCode } from './identity.js';
+export type { DeviceAction, PairingRequestData } from './identity.js';
 export { ProductRecordApi, PRODUCT_RECORD_KINDS, EncryptedRecordBcs, recordContext } from './product-record.js';
 export type { ProductRecordKind } from './product-record.js';
 export { createRecoveryCode, parseRecoveryCode, recoveryKeys, createDeviceEncryptionKeys,
@@ -73,6 +73,7 @@ export { commandResultKey, commandResultWrapContext, encryptCommandResult, decry
 export { ObjectiveApi } from './objective.js';
 export { OkrApi, OkrBcs, OkrMetricBcs, OkrObservationBcs, OKR_STATES, metricProgress, weightedProgress } from './okr.js';
 export { OrganizationApi } from './organization.js';
+export type { OrganizationNameLookup } from './organization.js';
 export { AgentApi } from './agent.js';
 export { AgentPolicyApi } from './agent-policy.js';
 export { TaskApi } from './task.js';
