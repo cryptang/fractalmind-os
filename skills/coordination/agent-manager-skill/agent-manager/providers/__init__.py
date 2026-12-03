@@ -726,13 +726,19 @@ def resolve_launcher_command(launcher: str) -> str:
         candidates = [
             Path(os.path.expanduser("~")) / ".local" / "bin" / "gemini",
             Path(os.path.expanduser("~")) / "bin" / "gemini",
+            Path("/opt/homebrew/bin/gemini"),
             Path("/usr/local/bin/gemini"),
             Path("/usr/bin/gemini"),
         ]
         for candidate in candidates:
             if candidate.exists():
                 return str(candidate)
-        # Fall back to npx wrapper.
+        # Any other install on PATH (npm global prefix, nvm, volta, ...).
+        import shutil
+        on_path = shutil.which("gemini")
+        if on_path:
+            return on_path
+        # Fall back to npx wrapper (downloads the CLI on every launch).
         return "npx @google/gemini-cli"
 
     if launcher.lower() == "codex":
