@@ -463,8 +463,11 @@ func (b *FeishuBot) handleMessageEvent(ctx context.Context, event *larkim.P2Mess
 	if b.isContentDuplicate(msg.openID, msg.text) {
 		return nil
 	}
-	if msg.chatType != "p2p" {
+	if !acceptsChat(msg) {
 		return nil
+	}
+	if msg.chatType == "group" && !b.allowlist.Allowed(msg.openID, msg.userID) {
+		return nil // never answer strangers in a shared group
 	}
 	b.markActivity()
 
@@ -685,11 +688,18 @@ type feishuInboundMessage struct {
 	senderType     string
 	chatID         string
 	chatType       string
+	mentioned      bool
 	messageID      string
 	threadID       string
 	timestamp      string
 	replyIDType    string
 	replyID        string
+}
+
+// acceptsChat admits direct messages, and group messages only when they @-mention
+// someone: Feishu delivers a group message to the bot when the bot is mentioned.
+func acceptsChat(msg *feishuInboundMessage) bool {
+	return msg.chatType == "p2p" || (msg.chatType == "group" && msg.mentioned)
 }
 
 type feishuTextContent struct {
@@ -713,7 +723,13 @@ func parseFeishuInbound(event *larkim.P2MessageReceiveV1) (*feishuInboundMessage
 		return nil, err
 	}
 
-	text := strings.TrimSpace(content.Text)
+	text := content.Text
+	for _, mention := range msg.Mentions {
+		if mention != nil && mention.Key != nil {
+			text = strings.ReplaceAll(text, *mention.Key, "")
+		}
+	}
+	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil, nil
 	}
@@ -735,6 +751,7 @@ func parseFeishuInbound(event *larkim.P2MessageReceiveV1) (*feishuInboundMessage
 	}
 
 	return &feishuInboundMessage{
+		mentioned:   len(msg.Mentions) > 0,
 		text:        text,
 		openID:      openID,
 		userID:      userID,
