@@ -18,6 +18,7 @@ const Version = 2
 const (
 	RuntimeClaudeDesktop = "claudeDesktop"
 	RuntimeCodexApp      = "codexApp"
+	RuntimeAntigravity   = "antigravity"
 	RuntimeAgentManager  = "agentManager"
 )
 
@@ -186,6 +187,7 @@ type Demail struct {
 type Runtimes struct {
 	ClaudeDesktop ClaudeDesktopRuntime `yaml:"claudeDesktop,omitempty"`
 	CodexApp      CodexAppRuntime      `yaml:"codexApp,omitempty"`
+	Antigravity   AntigravityRuntime   `yaml:"antigravity,omitempty"`
 	AgentManager  AgentManagerRuntime  `yaml:"agentManager,omitempty"`
 }
 
@@ -199,6 +201,16 @@ type ClaudeDesktopRuntime struct {
 type CodexAppRuntime struct {
 	// Codex is the codex executable. Default: `codex` on PATH.
 	Codex                  string `yaml:"codex,omitempty"`
+	DeliveryTimeoutSeconds int    `yaml:"deliveryTimeoutSeconds,omitempty"`
+}
+
+// AntigravityRuntime delivers through the agent's inbox, which an Antigravity
+// sidecar running `fractalbot relay` forwards to the pinned conversation with
+// `agentapi send-message`.
+type AntigravityRuntime struct {
+	// AgentAPI is the agentapi executable. Default: `agentapi` on PATH
+	// (provided inside an Antigravity sidecar).
+	AgentAPI               string `yaml:"agentapi,omitempty"`
 	DeliveryTimeoutSeconds int    `yaml:"deliveryTimeoutSeconds,omitempty"`
 }
 
@@ -219,8 +231,8 @@ type Agent struct {
 	// Channels are channel instances as `type.name`.
 	Channels []string `yaml:"channels,omitempty"`
 	// Session is the receiver inside the runtime: the agent-manager agent
-	// (default main) or the Codex App thread ID (required). Claude Desktop
-	// agents have none.
+	// (default main), the Codex App thread ID (required), or the Antigravity
+	// conversation ID (required). Claude Desktop agents have none.
 	Session string `yaml:"session,omitempty"`
 }
 

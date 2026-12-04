@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -59,8 +58,6 @@ type RelayOptions struct {
 const (
 	defaultRelayPoll         = 500 * time.Millisecond
 	relayWriteTimeout        = 2 * time.Second
-	relayDoneDir             = "done"
-	relayFailedDir           = "failed"
 	messagingSocketPermsMask = 0o077
 )
 
@@ -80,13 +77,8 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 	if err := checkMessagingSocket(opts.SocketPath); err != nil {
 		return err
 	}
-	for _, dir := range []string{inbox, filepath.Join(inbox, relayDoneDir), filepath.Join(inbox, relayFailedDir)} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return fmt.Errorf("create %s: %w", dir, err)
-		}
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return fmt.Errorf("secure %s: %w", dir, err)
-		}
+	if err := prepareRelayInbox(inbox); err != nil {
+		return err
 	}
 	release, err := acquireRelayLock(inbox, opts.SocketPath)
 	if err != nil {
@@ -102,8 +94,11 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
+	deliver := func(prompt string) error {
+		return sendToSession(opts.SocketPath, opts.Token, prompt)
+	}
 	for {
-		n, err := relayOnce(inbox, opts.SocketPath, opts.Token, logf)
+		n, err := drainInbox(inbox, deliver, logf)
 		if err != nil {
 			if opts.Once {
 				return err
@@ -124,51 +119,6 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 			return nil
 		}
 	}
-}
-
-// relayOnce delivers queued envelopes in name order. A delivered envelope
-// moves to done/, an unreadable one to failed/; a socket error stops the pass
-// and leaves the rest queued.
-func relayOnce(inbox, socketPath, token string, logf func(string, ...any)) (int, error) {
-	entries, err := os.ReadDir(inbox)
-	if err != nil {
-		return 0, fmt.Errorf("read inbox: %w", err)
-	}
-	n := 0
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" || strings.HasPrefix(entry.Name(), ".") {
-			continue
-		}
-		path := filepath.Join(inbox, entry.Name())
-		info, err := os.Lstat(path)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return n, err
-		}
-		if !info.Mode().IsRegular() {
-			logf("relay ignored non-regular inbox entry %s", entry.Name())
-			continue
-		}
-		_, prompt, err := ReadInboxFile(path)
-		if err != nil {
-			if moveErr := os.Rename(path, filepath.Join(inbox, relayFailedDir, entry.Name())); moveErr != nil && !errors.Is(moveErr, os.ErrNotExist) {
-				return n, fmt.Errorf("quarantine invalid envelope: %w", moveErr)
-			}
-			logf("relay quarantined invalid envelope %s: %v", entry.Name(), err)
-			continue
-		}
-		if err := sendToSession(socketPath, token, prompt); err != nil {
-			return n, err
-		}
-		if err := os.Rename(path, filepath.Join(inbox, relayDoneDir, entry.Name())); err != nil {
-			return n, fmt.Errorf("archive delivered envelope: %w", err)
-		}
-		n++
-		logf("relay delivered %s", entry.Name())
-	}
-	return n, nil
 }
 
 func sendToSession(socketPath, token, prompt string) error {

@@ -319,3 +319,65 @@ func TestReadmeExampleParses(t *testing.T) {
 		t.Fatalf("README.md example: %v", err)
 	}
 }
+
+func TestAntigravityRuntimeConfig(t *testing.T) {
+	raw := `version: 2
+dataDir: ~/.fractalbot
+runtimes:
+  antigravity:
+    agentapi: ~/bin/agentapi
+    deliveryTimeoutSeconds: 45
+agents:
+  burry:
+    workspace: ~/burry-claw
+    runtime: antigravity
+    session: ` + threadID + `
+`
+	for _, goos := range []string{"darwin", "linux"} {
+		f := newFixture(t, goos)
+		cfg, err := Parse([]byte(raw), f.platform)
+		if err != nil {
+			t.Fatalf("%s Parse: %v", goos, err)
+		}
+		if cfg.Runtimes.Antigravity.AgentAPI != filepath.Join(f.home, "bin", "agentapi") || cfg.Runtimes.Antigravity.DeliveryTimeoutSeconds != 45 {
+			t.Fatalf("runtimes.antigravity: %+v", cfg.Runtimes.Antigravity)
+		}
+		if cfg.Agents["burry"].Session != threadID {
+			t.Fatalf("session: %+v", cfg.Agents["burry"])
+		}
+		rep := Check(cfg, CheckOptions{
+			Secrets:  secrets.Environment{GOOS: goos, LookupEnv: func(string) (string, bool) { return "", false }, Exists: func(string) bool { return false }},
+			LookPath: func(string) (string, error) { return "", errors.New("not found") },
+		})
+		if !rep.OK() {
+			t.Fatalf("antigravity config check should not require agentapi on gateway PATH: %v", rep.Problems)
+		}
+		var out bytes.Buffer
+		rep.Write(&out)
+		if !strings.Contains(out.String(), "Antigravity conversation "+threadID) {
+			t.Fatalf("report missing antigravity session:\n%s", out.String())
+		}
+	}
+
+	// Default agentapi is "agentapi", bad session and negative timeout are rejected.
+	f := newFixture(t, "darwin")
+	minimal := `version: 2
+agents:
+  burry:
+    workspace: ~/burry-claw
+    runtime: antigravity
+    session: ` + threadID + `
+`
+	cfg, err := Parse([]byte(minimal), f.platform)
+	if err != nil || cfg.Runtimes.Antigravity.AgentAPI != "agentapi" {
+		t.Fatalf("default agentapi: cfg=%+v err=%v", cfg, err)
+	}
+	badSession := strings.Replace(minimal, threadID, "not-a-uuid", 1)
+	if _, err := Parse([]byte(badSession), f.platform); err == nil || !strings.Contains(err.Error(), "Antigravity conversation ID") {
+		t.Fatalf("bad session: %v", err)
+	}
+	negTimeout := strings.Replace(raw, "deliveryTimeoutSeconds: 45", "deliveryTimeoutSeconds: -1", 1)
+	if _, err := Parse([]byte(negTimeout), f.platform); err == nil || !strings.Contains(err.Error(), "must not be negative") {
+		t.Fatalf("negative timeout: %v", err)
+	}
+}

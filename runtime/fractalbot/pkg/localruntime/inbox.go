@@ -135,11 +135,17 @@ func ReadInboxFile(path string) (Envelope, string, error) {
 	return file.Envelope, file.Prompt, nil
 }
 
+const (
+	relayDoneDir   = "done"
+	relayFailedDir = "failed"
+)
+
 // relayLock records the relay that consumes an inbox: `<inbox>/.relay.lock/
-// owner.json`. A lock whose process or socket is gone is stale.
+// owner.json`. A lock whose process (or, when set, messaging socket) is gone
+// is stale.
 type relayLock struct {
 	PID        int    `json:"pid"`
-	SocketPath string `json:"socket_path"`
+	SocketPath string `json:"socket_path,omitempty"`
 }
 
 func lockDir(inbox string) string { return filepath.Join(inbox, ".relay.lock") }
@@ -153,14 +159,77 @@ func readRelayLock(inbox string) (relayLock, error) {
 	if err := json.Unmarshal(data, &owner); err != nil {
 		return relayLock{}, err
 	}
-	if owner.PID <= 0 || strings.TrimSpace(owner.SocketPath) == "" {
+	if owner.PID <= 0 {
 		return relayLock{}, errors.New("invalid relay lock")
 	}
 	return owner, nil
 }
 
 func (owner relayLock) live() bool {
-	return processIsAlive(owner.PID) && socketIsLive(owner.SocketPath)
+	if !processIsAlive(owner.PID) {
+		return false
+	}
+	if strings.TrimSpace(owner.SocketPath) == "" {
+		return true
+	}
+	return socketIsLive(owner.SocketPath)
+}
+
+func prepareRelayInbox(inbox string) error {
+	for _, dir := range []string{inbox, filepath.Join(inbox, relayDoneDir), filepath.Join(inbox, relayFailedDir)} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("create %s: %w", dir, err)
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return fmt.Errorf("secure %s: %w", dir, err)
+		}
+	}
+	return nil
+}
+
+// drainInbox delivers queued envelopes in name order. A delivered envelope
+// moves to done/, an unreadable one to failed/; a delivery error stops the
+// pass and leaves the rest queued.
+func drainInbox(inbox string, deliver func(prompt string) error, logf func(string, ...any)) (int, error) {
+	entries, err := os.ReadDir(inbox)
+	if err != nil {
+		return 0, fmt.Errorf("read inbox: %w", err)
+	}
+	n := 0
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		path := filepath.Join(inbox, entry.Name())
+		info, err := os.Lstat(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return n, err
+		}
+		if !info.Mode().IsRegular() {
+			logf("relay ignored non-regular inbox entry %s", entry.Name())
+			continue
+		}
+		_, prompt, err := ReadInboxFile(path)
+		if err != nil {
+			if moveErr := os.Rename(path, filepath.Join(inbox, relayFailedDir, entry.Name())); moveErr != nil && !errors.Is(moveErr, os.ErrNotExist) {
+				return n, fmt.Errorf("quarantine invalid envelope: %w", moveErr)
+			}
+			logf("relay quarantined invalid envelope %s: %v", entry.Name(), err)
+			continue
+		}
+		if err := deliver(prompt); err != nil {
+			return n, err
+		}
+		if err := os.Rename(path, filepath.Join(inbox, relayDoneDir, entry.Name())); err != nil {
+			return n, fmt.Errorf("archive delivered envelope: %w", err)
+		}
+		n++
+		logf("relay delivered %s", entry.Name())
+	}
+	return n, nil
 }
 
 // RelayRunning reports whether a live relay consumes an inbox.

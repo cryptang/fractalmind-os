@@ -122,6 +122,64 @@ func TestRunRelayAlreadyRunningIsSuccess(t *testing.T) {
 	}
 }
 
+func TestRunRelayAntigravity(t *testing.T) {
+	dir := t.TempDir()
+	ws := filepath.Join(dir, "burry")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const convID = "20d000f4-f0f4-4d83-9926-98476d1f8324"
+	configPath := filepath.Join(dir, "config.yaml")
+	contents := "version: 2\ndataDir: " + filepath.Join(dir, "data") + "\n" +
+		"runtimes:\n  antigravity: {agentapi: /opt/bin/agentapi, deliveryTimeoutSeconds: 45}\n" +
+		"agents:\n  burry: {workspace: " + ws + ", runtime: antigravity, session: " + convID + "}\n"
+	if err := os.WriteFile(configPath, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	useV2Host(t, "")
+	cfg, err := configv2.Load(configPath, v2Platform())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	original := antigravityRelayFn
+	t.Cleanup(func() { antigravityRelayFn = original })
+	called := false
+	antigravityRelayFn = func(_ context.Context, opts localruntime.AntigravityRelayOptions) error {
+		called = true
+		if opts.Inbox != cfg.Paths().Inbox("burry") || opts.Session != convID || opts.AgentAPI != "/opt/bin/agentapi" {
+			t.Fatalf("unexpected antigravity relay options: %#v", opts)
+		}
+		if opts.DeliveryTimeout != 45*time.Second || opts.PollInterval != 250*time.Millisecond || !opts.Once {
+			t.Fatalf("unexpected antigravity relay timing: %#v", opts)
+		}
+		return nil
+	}
+	var buf bytes.Buffer
+	code := runWithContext(context.Background(), []string{"--config", configPath, "relay", "--agent", "burry", "--poll-interval", "250ms", "--once"}, &buf)
+	if code != 0 || !called {
+		t.Fatalf("code=%d called=%t output=%q", code, called, buf.String())
+	}
+
+	wd, _ := os.Getwd()
+	t.Cleanup(func() { os.Chdir(wd) })
+	if err := os.Chdir(ws); err != nil {
+		t.Fatal(err)
+	}
+	called = false
+	if code := runWithContext(context.Background(), []string{"--config", configPath, "relay", "--poll-interval", "250ms", "--once"}, &buf); code != 0 || !called {
+		t.Fatalf("workspace match: code=%d output=%q", code, buf.String())
+	}
+
+	antigravityRelayFn = func(context.Context, localruntime.AntigravityRelayOptions) error {
+		return fmt.Errorf("%w (pid 456)", localruntime.ErrRelayRunning)
+	}
+	buf.Reset()
+	if code := runWithContext(context.Background(), []string{"--config", configPath, "relay", "--agent", "burry"}, &buf); code != 0 || !strings.Contains(buf.String(), "already consumes") {
+		t.Fatalf("already running: code=%d output=%q", code, buf.String())
+	}
+}
+
 func TestRunMessageSend(t *testing.T) {
 	configPath := writeMinimalConfig(t)
 	original := messageSendFn

@@ -105,6 +105,7 @@ func DefaultAdapters(cfg *configv2.Config) map[string]localruntime.Adapter {
 			Codex:   cfg.Runtimes.CodexApp.Codex,
 			Timeout: seconds(cfg.Runtimes.CodexApp.DeliveryTimeoutSeconds),
 		},
+		configv2.RuntimeAntigravity: localruntime.Antigravity{},
 		configv2.RuntimeAgentManager: localruntime.AgentManager{
 			Script: func(t localruntime.Target) string {
 				return cfg.AgentManagerScript(configv2.Agent{Workspace: t.Workspace})
