@@ -254,3 +254,127 @@ elif args[0] == "heartbeat":
 		t.Fatalf("failed heartbeat run: %+v", res)
 	}
 }
+
+func TestAntigravityDeliverAndRelay(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell script")
+	}
+	inbox := filepath.Join(t.TempDir(), "burry")
+	target := Target{Agent: "burry", Inbox: inbox, Session: thread}
+	ag := Antigravity{}
+
+	badTarget := target
+	badTarget.Session = "main"
+	if res := ag.Deliver(context.Background(), badTarget, request("hi")); res.Status != Failed {
+		t.Fatalf("bad session accepted: %+v", res)
+	}
+	badMode := request("hi")
+	badMode.Mode = HeartbeatRun
+	if res := ag.Deliver(context.Background(), target, badMode); res.Status != Failed {
+		t.Fatalf("non-assign mode accepted: %+v", res)
+	}
+
+	res := ag.Deliver(context.Background(), target, request("wake up"))
+	if res.Status != Queued || res.Err != nil || !strings.HasPrefix(res.Location, inbox) {
+		t.Fatalf("deliver: %+v", res)
+	}
+	if ag.Presence(context.Background(), target) != Offline {
+		t.Fatal("no relay yet: expected offline")
+	}
+	os.WriteFile(filepath.Join(inbox, "bad.json"), []byte("{"), 0o600)
+
+	outDir := t.TempDir()
+	logFile := filepath.Join(outDir, "sent.log")
+	agentapi := writeScript(t, "agentapi", `#!/bin/sh
+[ "$1" = send-message ] || exit 2
+case "$3" in
+  reject*) echo "secret-prompt-text" >&2; exit 3 ;;
+  slow*) sleep 2; exit 0 ;;
+esac
+printf '%s|%s\n' "$2" "$3" >> "`+logFile+`"
+`)
+
+	if err := RunAntigravityRelay(context.Background(), AntigravityRelayOptions{
+		Inbox: inbox, Session: thread, AgentAPI: agentapi, Once: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(logFile)
+	if err != nil || strings.TrimSpace(string(got)) != thread+"|wake up" {
+		t.Fatalf("relayed: %q err=%v", string(got), err)
+	}
+	if done, _ := os.ReadDir(filepath.Join(inbox, "done")); len(done) != 1 {
+		t.Fatalf("done: %d entries", len(done))
+	}
+	if bad, _ := os.ReadDir(filepath.Join(inbox, "failed")); len(bad) != 1 {
+		t.Fatalf("failed: %d entries", len(bad))
+	}
+
+	// Failed send leaves the envelope queued and never echoes stderr/prompt.
+	ag.Deliver(context.Background(), target, request("reject this"))
+	err = RunAntigravityRelay(context.Background(), AntigravityRelayOptions{
+		Inbox: inbox, Session: thread, AgentAPI: agentapi, Once: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "exit code 3") || strings.Contains(err.Error(), "secret-prompt-text") {
+		t.Fatalf("rejected send error: %v", err)
+	}
+	// Remove the rejected envelope so we can test timeout and online relay cleanly.
+	entries, _ := os.ReadDir(inbox)
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) == ".json" {
+			os.Remove(filepath.Join(inbox, e.Name()))
+		}
+	}
+
+	ag.Deliver(context.Background(), target, request("slow turn"))
+	err = RunAntigravityRelay(context.Background(), AntigravityRelayOptions{
+		Inbox: inbox, Session: thread, AgentAPI: agentapi, DeliveryTimeout: 50 * time.Millisecond, Once: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("timeout error: %v", err)
+	}
+	entries, _ = os.ReadDir(inbox)
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) == ".json" {
+			os.Remove(filepath.Join(inbox, e.Name()))
+		}
+	}
+
+	// A running relay holds the inbox: presence is online and a second relay stops.
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan error, 1)
+	go func() {
+		stopped <- RunAntigravityRelay(ctx, AntigravityRelayOptions{
+			Inbox: inbox, Session: thread, AgentAPI: agentapi, PollInterval: 10 * time.Millisecond,
+		})
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for ag.Presence(context.Background(), target) != Online {
+		if time.Now().After(deadline) {
+			t.Fatal("antigravity relay never came online")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := RunAntigravityRelay(context.Background(), AntigravityRelayOptions{
+		Inbox: inbox, Session: thread, AgentAPI: agentapi, Once: true,
+	}); !errors.Is(err, ErrRelayRunning) {
+		t.Fatalf("second relay: %v", err)
+	}
+	ag.Deliver(context.Background(), target, request("while online"))
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		data, _ := os.ReadFile(logFile)
+		if strings.Contains(string(data), thread+"|while online") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("running relay did not deliver, log=%q", string(data))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-stopped
+	if ag.Presence(context.Background(), target) != Offline {
+		t.Fatal("stopped relay must release the inbox")
+	}
+}

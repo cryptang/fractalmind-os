@@ -127,9 +127,9 @@ When several agents share a channel, an agent replies with `fractalbot message s
 | Field | Notes |
 | --- | --- |
 | `workspace` | Required, and must exist. `promptFile` paths and `fractalbot relay` are resolved against it. |
-| `runtime` | `claudeDesktop`, `codexApp` or `agentManager`. |
+| `runtime` | `claudeDesktop`, `codexApp`, `antigravity` or `agentManager`. |
 | `channels` | Channel instances as `type.name`. An agent with no channels only runs schedules. |
-| `session` | `codexApp`: the Codex thread ID (required). `agentManager`: the agent-manager agent (default `main`). `claudeDesktop`: none. |
+| `session` | `codexApp`: the Codex thread ID (required). `antigravity`: the Antigravity conversation ID (required). `agentManager`: the agent-manager agent (default `main`). `claudeDesktop`: none. |
 
 An agent has one runtime. To send one workspace's messages to one runtime and its schedules to another, configure two agents with the same workspace (for example `xiaoyi` with `runtime: codexApp` and channels, and `xiaoyi-desktop` with `runtime: claudeDesktop` and only schedules).
 
@@ -139,6 +139,7 @@ An agent has one runtime. To send one workspace's messages to one runtime and it
 | --- | --- | --- |
 | `claudeDesktop` | Writes the agent's inbox `<dataDir>/inbox/<agent>/`. `fractalbot relay`, started inside the agent's Claude Desktop session, moves each envelope into that session. | `deliveryTimeoutSeconds` |
 | `codexApp` | Runs `codex queue --thread <session>` in the workspace. Codex's own queue holds the message until the thread is free. | `codex` (executable, default `codex` on PATH), `deliveryTimeoutSeconds` |
+| `antigravity` | Writes the agent's inbox `<dataDir>/inbox/<agent>/`. `fractalbot relay`, started as an Antigravity sidecar, forwards each envelope to `<session>` with `agentapi send-message`. | `agentapi` (executable, default `agentapi` on PATH), `deliveryTimeoutSeconds` |
 | `agentManager` | Runs the workspace's agent-manager `assign <session>`. | `script` (default `.claude/skills/agent-manager/scripts/main.py`), `assignTimeoutSeconds`, `startIfMissing` |
 
 The inbox format is specified in [inbox-protocol.md](inbox-protocol.md).
@@ -148,6 +149,31 @@ Start the relay from a Claude Desktop session's start hook:
 ```sh
 fractalbot relay              # finds the agent whose workspace is the current directory
 fractalbot relay --agent xiaoyi
+```
+
+For an `antigravity` agent, run `fractalbot relay --agent <name>` as an [Antigravity sidecar](https://antigravity.google/docs/sidecars.md) so `agentapi` is on `PATH`:
+
+```json
+// ~/.gemini/config/sidecars/fractalbot-relay/sidecar.json
+{
+  "display_name": "FractalBot Relay",
+  "description": "Delivers queued FractalBot inbox envelopes to an Antigravity conversation.",
+  "command": "/path/to/fractalbot",
+  "args": ["relay", "--agent", "burry"],
+  "restart_policy": "always"
+}
+```
+
+Enable the sidecar under `sidecars` in `~/.gemini/config/config.json`:
+
+```json
+{
+  "sidecars": {
+    "fractalbot-relay": {
+      "enabled": true
+    }
+  }
+}
 ```
 
 ## Schedules
@@ -215,7 +241,7 @@ The gateway resolves secrets at startup and keeps them only in memory.
 
 ```
 <dataDir>/
-├── inbox/<agent>/                  claudeDesktop agents' inboxes
+├── inbox/<agent>/                  claudeDesktop and antigravity agents' inboxes
 ├── state/channels/<type>-<name>.json  deduplication, polling offset or cursor
 ├── state/selections.json           /use choices
 ├── state/schedules.json            schedule state and reported outcomes

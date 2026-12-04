@@ -69,6 +69,16 @@ func (c *Config) normalize(p Platform) error {
 			c.Runtimes.CodexApp.Codex = expanded
 		}
 	}
+	switch agentapi := c.Runtimes.Antigravity.AgentAPI; {
+	case agentapi == "":
+		c.Runtimes.Antigravity.AgentAPI = "agentapi"
+	case strings.ContainsAny(agentapi, `/\~`):
+		if expanded, err := p.ExpandPath(agentapi); err != nil {
+			ps.add("runtimes.antigravity.agentapi: %v", err)
+		} else {
+			c.Runtimes.Antigravity.AgentAPI = expanded
+		}
+	}
 	if c.Runtimes.AgentManager.Script == "" {
 		c.Runtimes.AgentManager.Script = DefaultAgentManagerScript
 	}
@@ -114,7 +124,7 @@ func (c *Config) validate(p Platform) error {
 
 func (c *Config) validateRuntimes(ps *problems) {
 	r := c.Runtimes
-	if r.ClaudeDesktop.DeliveryTimeoutSeconds < 0 || r.CodexApp.DeliveryTimeoutSeconds < 0 || r.AgentManager.AssignTimeoutSeconds < 0 {
+	if r.ClaudeDesktop.DeliveryTimeoutSeconds < 0 || r.CodexApp.DeliveryTimeoutSeconds < 0 || r.Antigravity.DeliveryTimeoutSeconds < 0 || r.AgentManager.AssignTimeoutSeconds < 0 {
 		ps.add("runtimes: timeouts must not be negative")
 	}
 	if script := r.AgentManager.Script; strings.Contains(script, "..") {
@@ -134,14 +144,14 @@ func (c *Config) validateAgents(ps *problems, p Platform) map[string][]string {
 			ps.add("%s: agent names use lower-case letters, digits, hyphens and underscores", prefix)
 		}
 		switch a.Runtime {
-		case RuntimeClaudeDesktop, RuntimeCodexApp, RuntimeAgentManager:
+		case RuntimeClaudeDesktop, RuntimeCodexApp, RuntimeAntigravity, RuntimeAgentManager:
 			if reason := p.runtimeSupport(a.Runtime); reason != "" {
 				ps.add("%s.runtime: %s", prefix, reason)
 			}
 		case "":
-			ps.add("%s.runtime: required (claudeDesktop, codexApp or agentManager)", prefix)
+			ps.add("%s.runtime: required (claudeDesktop, codexApp, antigravity or agentManager)", prefix)
 		default:
-			ps.add("%s.runtime: unsupported runtime %q (use claudeDesktop, codexApp or agentManager)", prefix, a.Runtime)
+			ps.add("%s.runtime: unsupported runtime %q (use claudeDesktop, codexApp, antigravity or agentManager)", prefix, a.Runtime)
 		}
 		if a.Workspace == "" {
 			ps.add("%s.workspace: required", prefix)
@@ -152,6 +162,10 @@ func (c *Config) validateAgents(ps *problems, p Platform) map[string][]string {
 		case RuntimeCodexApp:
 			if !uuidPattern.MatchString(a.Session) {
 				ps.add("%s.session: codexApp agents need the Codex thread ID (a lower-case UUID)", prefix)
+			}
+		case RuntimeAntigravity:
+			if !uuidPattern.MatchString(a.Session) {
+				ps.add("%s.session: antigravity agents need the Antigravity conversation ID (a lower-case UUID)", prefix)
 			}
 		case RuntimeClaudeDesktop:
 			if a.Session != "" {

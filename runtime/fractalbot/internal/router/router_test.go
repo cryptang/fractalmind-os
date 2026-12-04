@@ -210,4 +210,8 @@ func TestLifecycleCommands(t *testing.T) {
 	if err != nil || !strings.Contains(out, "burry: agentManager") || !strings.Contains(out, "xiaoyi: codexApp") {
 		t.Fatalf("doctor: %q %v", out, err)
 	}
+	adapters := DefaultAdapters(r.cfg)
+	if a, ok := adapters[configv2.RuntimeAntigravity]; !ok || a.Name() != "antigravity" {
+		t.Fatalf("DefaultAdapters missing antigravity: %#v", adapters)
+	}
 }
