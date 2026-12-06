@@ -381,3 +381,79 @@ agents:
 		t.Fatalf("negative timeout: %v", err)
 	}
 }
+
+func TestGeminiAppRuntimeConfig(t *testing.T) {
+	const convID = "c_0123456789abcdef"
+	raw := `version: 2
+dataDir: ~/.fractalbot
+runtimes:
+  geminiApp:
+    bundleId: com.google.GeminiMacOS.beta
+    deliveryTimeoutSeconds: 45
+agents:
+  gemini:
+    workspace: ~/burry-claw
+    runtime: geminiApp
+    session: ` + convID + `
+`
+	f := newFixture(t, "darwin")
+	cfg, err := Parse([]byte(raw), f.platform)
+	if err != nil {
+		t.Fatalf("darwin Parse: %v", err)
+	}
+	if cfg.Runtimes.GeminiApp.BundleID != "com.google.GeminiMacOS.beta" || cfg.Runtimes.GeminiApp.DeliveryTimeoutSeconds != 45 {
+		t.Fatalf("runtimes.geminiApp: %+v", cfg.Runtimes.GeminiApp)
+	}
+	if cfg.Agents["gemini"].Session != convID {
+		t.Fatalf("session: %+v", cfg.Agents["gemini"])
+	}
+	rep := Check(cfg, CheckOptions{
+		Secrets:  secrets.Environment{GOOS: "darwin", LookupEnv: func(string) (string, bool) { return "", false }, Exists: func(string) bool { return false }},
+		LookPath: func(string) (string, error) { return "", errors.New("not found") },
+	})
+	if !rep.OK() {
+		t.Fatalf("geminiApp config check should not require extra executables: %v", rep.Problems)
+	}
+	var out bytes.Buffer
+	rep.Write(&out)
+	if !strings.Contains(out.String(), "Gemini App conversation "+convID) {
+		t.Fatalf("report missing geminiApp session:\n%s", out.String())
+	}
+
+	// Non-macOS platforms are rejected.
+	linuxFixture := newFixture(t, "linux")
+	if _, err := Parse([]byte(raw), linuxFixture.platform); err == nil || !strings.Contains(err.Error(), "runs on macOS") {
+		t.Fatalf("linux should reject geminiApp, got: %v", err)
+	}
+	winPlatform := Platform{
+		GOOS:       "windows",
+		Home:       `C:\Users\me`,
+		Getenv:     func(string) string { return "" },
+		DirExists:  func(string) bool { return true },
+		FileExists: func(string) bool { return true },
+	}
+	if _, err := Parse([]byte(raw), winPlatform); err == nil || !strings.Contains(err.Error(), "runs on macOS") {
+		t.Fatalf("windows should reject geminiApp, got: %v", err)
+	}
+
+	// Default bundleId, bad session, and negative timeout.
+	minimal := `version: 2
+agents:
+  gemini:
+    workspace: ~/burry-claw
+    runtime: geminiApp
+    session: ` + convID + `
+`
+	cfg, err = Parse([]byte(minimal), f.platform)
+	if err != nil || cfg.Runtimes.GeminiApp.BundleID != "com.google.GeminiMacOS" {
+		t.Fatalf("default bundleId: cfg=%+v err=%v", cfg, err)
+	}
+	badSession := strings.Replace(minimal, convID, "not-a-conv", 1)
+	if _, err := Parse([]byte(badSession), f.platform); err == nil || !strings.Contains(err.Error(), "Gemini conversation ID") {
+		t.Fatalf("bad session: %v", err)
+	}
+	negTimeout := strings.Replace(raw, "deliveryTimeoutSeconds: 45", "deliveryTimeoutSeconds: -1", 1)
+	if _, err := Parse([]byte(negTimeout), f.platform); err == nil || !strings.Contains(err.Error(), "must not be negative") {
+		t.Fatalf("negative timeout: %v", err)
+	}
+}

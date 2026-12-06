@@ -180,6 +180,64 @@ func TestRunRelayAntigravity(t *testing.T) {
 	}
 }
 
+func TestRunRelayGeminiApp(t *testing.T) {
+	dir := t.TempDir()
+	ws := filepath.Join(dir, "gemini")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const convID = "c_0123456789abcdef"
+	configPath := filepath.Join(dir, "config.yaml")
+	contents := "version: 2\ndataDir: " + filepath.Join(dir, "data") + "\n" +
+		"runtimes:\n  geminiApp: {bundleId: com.google.GeminiMacOS, deliveryTimeoutSeconds: 45}\n" +
+		"agents:\n  gemini: {workspace: " + ws + ", runtime: geminiApp, session: " + convID + "}\n"
+	if err := os.WriteFile(configPath, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	useV2Host(t, "")
+	cfg, err := configv2.Load(configPath, v2Platform())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	original := geminiAppRelayFn
+	t.Cleanup(func() { geminiAppRelayFn = original })
+	called := false
+	geminiAppRelayFn = func(_ context.Context, opts localruntime.GeminiAppRelayOptions) error {
+		called = true
+		if opts.Inbox != cfg.Paths().Inbox("gemini") || opts.Session != convID || opts.BundleID != "com.google.GeminiMacOS" {
+			t.Fatalf("unexpected geminiApp relay options: %#v", opts)
+		}
+		if opts.DeliveryTimeout != 45*time.Second || opts.PollInterval != 250*time.Millisecond || !opts.Once {
+			t.Fatalf("unexpected geminiApp relay timing: %#v", opts)
+		}
+		return nil
+	}
+	var buf bytes.Buffer
+	code := runWithContext(context.Background(), []string{"--config", configPath, "relay", "--agent", "gemini", "--poll-interval", "250ms", "--once"}, &buf)
+	if code != 0 || !called {
+		t.Fatalf("code=%d called=%t output=%q", code, called, buf.String())
+	}
+
+	wd, _ := os.Getwd()
+	t.Cleanup(func() { os.Chdir(wd) })
+	if err := os.Chdir(ws); err != nil {
+		t.Fatal(err)
+	}
+	called = false
+	if code := runWithContext(context.Background(), []string{"--config", configPath, "relay", "--poll-interval", "250ms", "--once"}, &buf); code != 0 || !called {
+		t.Fatalf("workspace match: code=%d output=%q", code, buf.String())
+	}
+
+	geminiAppRelayFn = func(context.Context, localruntime.GeminiAppRelayOptions) error {
+		return fmt.Errorf("%w (pid 789)", localruntime.ErrRelayRunning)
+	}
+	buf.Reset()
+	if code := runWithContext(context.Background(), []string{"--config", configPath, "relay", "--agent", "gemini"}, &buf); code != 0 || !strings.Contains(buf.String(), "already consumes") {
+		t.Fatalf("already running: code=%d output=%q", code, buf.String())
+	}
+}
+
 func TestRunMessageSend(t *testing.T) {
 	configPath := writeMinimalConfig(t)
 	original := messageSendFn

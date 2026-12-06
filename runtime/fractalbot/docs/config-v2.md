@@ -127,9 +127,9 @@ When several agents share a channel, an agent replies with `fractalbot message s
 | Field | Notes |
 | --- | --- |
 | `workspace` | Required, and must exist. `promptFile` paths and `fractalbot relay` are resolved against it. |
-| `runtime` | `claudeDesktop`, `codexApp`, `antigravity` or `agentManager`. |
+| `runtime` | `claudeDesktop`, `codexApp`, `antigravity`, `geminiApp` or `agentManager`. |
 | `channels` | Channel instances as `type.name`. An agent with no channels only runs schedules. |
-| `session` | `codexApp`: the Codex thread ID (required). `antigravity`: the Antigravity conversation ID (required). `agentManager`: the agent-manager agent (default `main`). `claudeDesktop`: none. |
+| `session` | `codexApp`: the Codex thread ID (required). `antigravity`: the Antigravity conversation ID (required). `geminiApp`: the Gemini App conversation ID (`c_<hex>`, required). `agentManager`: the agent-manager agent (default `main`). `claudeDesktop`: none. |
 
 An agent has one runtime. To send one workspace's messages to one runtime and its schedules to another, configure two agents with the same workspace (for example `xiaoyi` with `runtime: codexApp` and channels, and `xiaoyi-desktop` with `runtime: claudeDesktop` and only schedules).
 
@@ -140,6 +140,7 @@ An agent has one runtime. To send one workspace's messages to one runtime and it
 | `claudeDesktop` | Writes the agent's inbox `<dataDir>/inbox/<agent>/`. `fractalbot relay`, started inside the agent's Claude Desktop session, moves each envelope into that session. | `deliveryTimeoutSeconds` |
 | `codexApp` | Runs `codex queue --thread <session>` in the workspace. Codex's own queue holds the message until the thread is free. | `codex` (executable, default `codex` on PATH), `deliveryTimeoutSeconds` |
 | `antigravity` | Writes the agent's inbox `<dataDir>/inbox/<agent>/`. `fractalbot relay`, started as an Antigravity sidecar, forwards each envelope to `<session>` with `agentapi send-message`. | `agentapi` (executable, default `agentapi` on PATH), `deliveryTimeoutSeconds` |
+| `geminiApp` | macOS only. Writes the agent's inbox `<dataDir>/inbox/<agent>/`. `fractalbot relay` delivers each envelope to the pinned Gemini macOS App conversation via macOS Accessibility (`AXUIElement`) without activating the window or touching the clipboard. | `bundleId` (default `com.google.GeminiMacOS`), `deliveryTimeoutSeconds` |
 | `agentManager` | Runs the workspace's agent-manager `assign <session>`. | `script` (default `.claude/skills/agent-manager/scripts/main.py`), `assignTimeoutSeconds`, `startIfMissing` |
 
 The inbox format is specified in [inbox-protocol.md](inbox-protocol.md).
@@ -175,6 +176,18 @@ Enable the sidecar under `sidecars` in `~/.gemini/config/config.json`:
   }
 }
 ```
+
+For a `geminiApp` agent (macOS only):
+
+1. Grant **System Settings → Privacy & Security → Accessibility** to the `fractalbot` executable (or the terminal / launchd host running `fractalbot relay`).
+2. Pin a conversation in Gemini.app and set `session` to its `c_<hex>` conversation ID (matching the sidebar Accessibility identifier `sidebar.conversation.c_<hex>` or `c_` prefixed to the ID in the Gemini web URL `gemini.google.com/app/<hex>`).
+3. Run the relay while Gemini.app has an open window:
+
+```sh
+fractalbot relay --agent gemini
+```
+
+The relay switches to the pinned conversation in the background, waits while Gemini is generating a response (`stop_button` active) or while the composer contains an unsent draft, writes the prompt directly via `AXValue`, presses `send_button`, and verifies submission before archiving the envelope to `done/`.
 
 ## Schedules
 
@@ -241,7 +254,7 @@ The gateway resolves secrets at startup and keeps them only in memory.
 
 ```
 <dataDir>/
-├── inbox/<agent>/                  claudeDesktop and antigravity agents' inboxes
+├── inbox/<agent>/                  claudeDesktop, antigravity and geminiApp agents' inboxes
 ├── state/channels/<type>-<name>.json  deduplication, polling offset or cursor
 ├── state/selections.json           /use choices
 ├── state/schedules.json            schedule state and reported outcomes
@@ -267,7 +280,7 @@ It exits 1 on any problem. It checks that:
 - shared channels have a valid `default`;
 - workspaces and prompt files exist;
 - cron expressions and time zones parse;
-- the channels and runtimes work on this OS (iMessage needs macOS; `claudeDesktop` and `codexApp` need macOS or Windows; `agentManager` needs tmux, so it does not run on Windows outside WSL);
+- the channels and runtimes work on this OS (iMessage and `geminiApp` need macOS; `claudeDesktop` and `codexApp` need macOS or Windows; `agentManager` needs tmux, so it does not run on Windows outside WSL);
 - the `codex` and `tmux` executables exist;
 - every secret is set.
 

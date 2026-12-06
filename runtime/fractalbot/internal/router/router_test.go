@@ -214,4 +214,7 @@ func TestLifecycleCommands(t *testing.T) {
 	if a, ok := adapters[configv2.RuntimeAntigravity]; !ok || a.Name() != "antigravity" {
 		t.Fatalf("DefaultAdapters missing antigravity: %#v", adapters)
 	}
+	if a, ok := adapters[configv2.RuntimeGeminiApp]; !ok || a.Name() != "geminiApp" {
+		t.Fatalf("DefaultAdapters missing geminiApp: %#v", adapters)
+	}
 }

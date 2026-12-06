@@ -19,6 +19,7 @@ const (
 	RuntimeClaudeDesktop = "claudeDesktop"
 	RuntimeCodexApp      = "codexApp"
 	RuntimeAntigravity   = "antigravity"
+	RuntimeGeminiApp     = "geminiApp"
 	RuntimeAgentManager  = "agentManager"
 )
 
@@ -188,6 +189,7 @@ type Runtimes struct {
 	ClaudeDesktop ClaudeDesktopRuntime `yaml:"claudeDesktop,omitempty"`
 	CodexApp      CodexAppRuntime      `yaml:"codexApp,omitempty"`
 	Antigravity   AntigravityRuntime   `yaml:"antigravity,omitempty"`
+	GeminiApp     GeminiAppRuntime     `yaml:"geminiApp,omitempty"`
 	AgentManager  AgentManagerRuntime  `yaml:"agentManager,omitempty"`
 }
 
@@ -214,6 +216,16 @@ type AntigravityRuntime struct {
 	DeliveryTimeoutSeconds int    `yaml:"deliveryTimeoutSeconds,omitempty"`
 }
 
+// GeminiAppRuntime delivers through the agent's inbox, which `fractalbot relay`
+// forwards to the pinned Gemini macOS App conversation via macOS Accessibility
+// (AXUIElement) without activating the window or touching the clipboard.
+type GeminiAppRuntime struct {
+	// BundleID is the macOS bundle identifier of Gemini.app. Default:
+	// `com.google.GeminiMacOS`.
+	BundleID               string `yaml:"bundleId,omitempty"`
+	DeliveryTimeoutSeconds int    `yaml:"deliveryTimeoutSeconds,omitempty"`
+}
+
 // AgentManagerRuntime assigns to tmux agents through agent-manager.
 type AgentManagerRuntime struct {
 	// Script is relative to the agent's workspace unless absolute. Default:
@@ -231,8 +243,9 @@ type Agent struct {
 	// Channels are channel instances as `type.name`.
 	Channels []string `yaml:"channels,omitempty"`
 	// Session is the receiver inside the runtime: the agent-manager agent
-	// (default main), the Codex App thread ID (required), or the Antigravity
-	// conversation ID (required). Claude Desktop agents have none.
+	// (default main), the Codex App thread ID (required), the Antigravity
+	// conversation ID (required), or the Gemini App conversation ID
+	// (`c_<hex>`, required). Claude Desktop agents have none.
 	Session string `yaml:"session,omitempty"`
 }
 

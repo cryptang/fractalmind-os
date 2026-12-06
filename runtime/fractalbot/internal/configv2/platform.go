@@ -121,6 +121,10 @@ func (p Platform) runtimeSupport(name string) string {
 		if p.GOOS != "darwin" && p.GOOS != "windows" {
 			return name + " needs the desktop app, which runs on macOS and Windows"
 		}
+	case RuntimeGeminiApp:
+		if p.GOOS != "darwin" {
+			return "geminiApp needs the Gemini macOS app, which runs on macOS"
+		}
 	case RuntimeAgentManager:
 		if p.GOOS == "windows" {
 			return "agentManager needs tmux; run FractalBot inside WSL on Windows"
