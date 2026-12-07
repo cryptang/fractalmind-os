@@ -3971,6 +3971,11 @@ def cmd_adapter(args):
     """Run the local JSON runtime adapter."""
     return adapter_cmd_adapter(args, deps=_lifecycle_deps_module())
 
+def cmd_mcp(args):
+    """Run the stdio MCP server for managing local tmux agents."""
+    from mcp_server import run_mcp_command
+    return run_mcp_command(args)
+
 def main():
     parser = create_parser()
     args = parser.parse_args()
@@ -3989,6 +3994,7 @@ def main():
         cmd_list=cmd_list,
         cmd_doctor=cmd_doctor,
         cmd_adapter=cmd_adapter,
+        cmd_mcp=cmd_mcp,
         cmd_start=cmd_start,
         cmd_stop=cmd_stop,
         cmd_status=cmd_status,

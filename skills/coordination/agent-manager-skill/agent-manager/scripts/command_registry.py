@@ -7,6 +7,7 @@ def get_command_handlers(
     cmd_list: Callable,
     cmd_doctor: Callable,
     cmd_adapter: Optional[Callable] = None,
+    cmd_mcp: Optional[Callable] = None,
     cmd_start: Callable,
     cmd_stop: Callable,
     cmd_status: Callable,
@@ -38,4 +39,6 @@ def get_command_handlers(
     }
     if cmd_adapter is not None:
         handlers['adapter'] = cmd_adapter
+    if cmd_mcp is not None:
+        handlers['mcp'] = cmd_mcp
     return handlers

@@ -427,6 +427,42 @@ On reserved `main` with Cursor or Grok, non-heartbeat `assign` interrupts the
 current TUI turn first. FractalBot heartbeat/dream envelopes that start with
 `# FractalBot Heartbeat` still deliver without preemption.
 
+### `mcp` - Stdio MCP Server
+
+Expose `agent-manager` over standard JSON-RPC 2.0 stdio MCP (zero third-party dependencies, Python 3.9+ stdlib only) so sandboxed desktop clients (such as Gemini.app) can manage local tmux agents without direct shell access to the host tmux socket.
+
+```bash
+$CLI mcp [--repo-root /path/to/workspace]
+```
+
+Exposed tools:
+- `agent_list` (`running_only`)
+- `agent_status` (`agent`)
+- `agent_monitor` (`agent`, `lines`)
+- `agent_assign` (`agent`, `task_file` or `task`)
+- `agent_send` (`agent`, `message`, `send_enter`)
+- `agent_start` (`agent`, `working_dir`, `restore`)
+- `agent_stop` (`agent`)
+- `agent_doctor` (`deep`)
+
+Example MCP client configuration:
+
+```json
+{
+  "mcpServers": {
+    "agent-manager": {
+      "command": "/usr/bin/python3",
+      "args": [
+        "/path/to/workspace/.agent/skills/agent-manager/scripts/main.py",
+        "mcp",
+        "--repo-root",
+        "/path/to/workspace"
+      ]
+    }
+  }
+}
+```
+
 ## Disabling Agents
 
 Agents can be temporarily disabled to prevent them from being started (useful for maintenance, testing, or decommissioning).
