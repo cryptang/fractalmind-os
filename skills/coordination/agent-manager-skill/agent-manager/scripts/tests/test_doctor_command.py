@@ -31,6 +31,12 @@ class _SubprocessMissing:
         raise FileNotFoundError
 
 
+class _SubprocessPermissionDenied:
+    @staticmethod
+    def run(*args, **kwargs):
+        raise PermissionError(1, 'Operation not permitted', 'crontab')
+
+
 class DoctorCommandTests(unittest.TestCase):
     def setUp(self):
         self.temp_root = Path(tempfile.mkdtemp(prefix='agent-manager-doctor-'))
@@ -119,6 +125,49 @@ class DoctorCommandTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('❌ tmux: missing', text)
         self.assertIn('❌ crontab: command not found', text)
+
+    def test_doctor_handles_crontab_permission_denied(self):
+        (self.temp_root / 'agents').mkdir(parents=True, exist_ok=True)
+        (self.temp_root / '.agents' / 'skills').mkdir(parents=True, exist_ok=True)
+        (self.temp_root / '.claude').mkdir(parents=True, exist_ok=True)
+
+        class Deps:
+            sys = sys
+            subprocess = _SubprocessPermissionDenied
+            Path = Path
+
+            @staticmethod
+            def get_repo_root():
+                return self.temp_root
+
+            @staticmethod
+            def check_tmux():
+                return True
+
+            @staticmethod
+            def list_all_agents(_agents_dir=None):
+                return {'EMP_0001': {'file_id': 'EMP_0001', 'enabled': True}}
+
+            @staticmethod
+            def get_agent_id(config):
+                return config.get('file_id', '').lower().replace('_', '-')
+
+            @staticmethod
+            def resolve_launcher_command(_launcher):
+                return 'codex'
+
+            @staticmethod
+            def _tmux_install_hint():
+                return 'install tmux'
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = cmd_doctor(argparse.Namespace(deep=False), deps=Deps)
+
+        text = out.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn('⚠️  crontab: permission denied', text)
+        self.assertIn('✅ Doctor checks passed', text)
 
 
 if __name__ == '__main__':
