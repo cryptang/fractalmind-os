@@ -105,7 +105,7 @@ func TestRunMCPStdioLifecycleAndTools(t *testing.T) {
 	}
 	sendTool := tools[0].(map[string]any)
 	sendAnn := sendTool["annotations"].(map[string]any)
-	if sendAnn["destructiveHint"] != false || sendAnn["readOnlyHint"] != false {
+	if sendAnn["destructiveHint"] != true || sendAnn["readOnlyHint"] != false {
 		t.Fatalf("unexpected send annotations: %#v", sendAnn)
 	}
 	healthTool := tools[1].(map[string]any)
@@ -149,6 +149,54 @@ func TestRunMCPStdioLifecycleAndTools(t *testing.T) {
 	errObj := resps[7]["error"].(map[string]any)
 	if int(errObj["code"].(float64)) != -32601 {
 		t.Fatalf("expected -32601, got %#v", errObj)
+	}
+}
+
+func TestMCPNonDestructiveToolsList(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		env  string
+	}{
+		{
+			name: "flag",
+			args: []string{"--gateway", "127.0.0.1:18789", "--non-destructive"},
+		},
+		{
+			name: "environment",
+			args: []string{"--gateway", "127.0.0.1:18789"},
+			env:  "1",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("FRACTALBOT_MCP_NON_DESTRUCTIVE", tt.env)
+			origIn, origOut := mcpStdin, mcpStdout
+			t.Cleanup(func() {
+				mcpStdin, mcpStdout = origIn, origOut
+			})
+
+			var stdout, stderr bytes.Buffer
+			mcpStdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}` + "\n")
+			mcpStdout = &stdout
+			if code := runMCPCommand(context.Background(), "", 0, tt.args, &stderr); code != 0 {
+				t.Fatalf("code=%d stderr=%q", code, stderr.String())
+			}
+
+			var response map[string]any
+			if err := json.Unmarshal(stdout.Bytes(), &response); err != nil {
+				t.Fatalf("invalid tools/list response: %v (%q)", err, stdout.String())
+			}
+			tools := response["result"].(map[string]any)["tools"].([]any)
+			for _, rawTool := range tools {
+				tool := rawTool.(map[string]any)
+				annotations := tool["annotations"].(map[string]any)
+				if annotations["destructiveHint"] != false {
+					t.Fatalf("%s destructiveHint=%#v, want false", tool["name"], annotations["destructiveHint"])
+				}
+			}
+		})
 	}
 }
 
