@@ -20,6 +20,7 @@ import (
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/configv2"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/followup"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/heartbeat"
+	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/outbox"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/router"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/secrets"
 	"github.com/gorilla/websocket"
@@ -38,8 +39,11 @@ type Server struct {
 	messageBus   *bus.MessageBus
 	heartbeat    *heartbeat.Scheduler
 	followups    *followup.Scheduler
+	outboxStore  *outbox.Store
+	outbox       *outbox.Dispatcher
 	redactor     *secrets.Redactor
 	startTime    time.Time
+	now          func() time.Time
 }
 
 // Options are what a server needs beyond its configuration.
@@ -77,7 +81,7 @@ func NewServer(cfg *configv2.Config, opts Options) (*Server, error) {
 	followups := followup.NewScheduler(timers, time.Second, func(ctx context.Context, timer followup.Timer) error {
 		return rt.EnqueueDurable(ctx, timer.Agent, timer.ID, timer.DueAt, timer.Prompt)
 	})
-	return &Server{
+	server := &Server{
 		config: cfg,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
@@ -91,7 +95,22 @@ func NewServer(cfg *configv2.Config, opts Options) (*Server, error) {
 		heartbeat:  scheduler,
 		followups:  followups,
 		redactor:   opts.Redactor,
-	}, nil
+	}
+	store, err := outbox.Open(cfg.Paths().Outbox())
+	if err != nil {
+		_ = followups.Close()
+		messageBus.Close()
+		messageBus.Wait()
+		return nil, fmt.Errorf("initialize outbox: %w", err)
+	}
+	attempts, base, maxDelay := cfg.OutboxRetry()
+	server.outboxStore = store
+	server.outbox = outbox.NewDispatcher(store, server.deliverOutbox, outbox.Settings{
+		MaxAttempts: attempts,
+		BaseDelay:   base,
+		MaxDelay:    maxDelay,
+	})
+	return server, nil
 }
 
 // ScheduleConfig turns the configuration's schedules into the scheduler's
@@ -166,9 +185,17 @@ func (s *Server) Start(ctx context.Context) error {
 		_ = listener.Close()
 		return fmt.Errorf("failed to start schedules: %w", err)
 	}
-	if err := s.followups.Start(ctx); err != nil {
-		_ = listener.Close()
-		return fmt.Errorf("failed to start follow-ups: %w", err)
+	if s.followups != nil {
+		if err := s.followups.Start(ctx); err != nil {
+			_ = listener.Close()
+			return fmt.Errorf("failed to start follow-ups: %w", err)
+		}
+	}
+	if s.outbox != nil {
+		if err := s.outbox.Start(ctx); err != nil {
+			_ = listener.Close()
+			return fmt.Errorf("failed to start outbox: %w", err)
+		}
 	}
 	go func() {
 		log.Printf("🌐 HTTP server listening on %s", s.httpServer.Addr)
@@ -190,6 +217,11 @@ func (s *Server) Stop() error {
 		}
 		if err := s.followups.Close(); err != nil {
 			return fmt.Errorf("failed to close follow-up store: %w", err)
+		}
+	}
+	if s.outbox != nil {
+		if err := s.outbox.Stop(ctx); err != nil {
+			return fmt.Errorf("failed to stop outbox: %w", err)
 		}
 	}
 	if err := s.heartbeat.Stop(ctx); err != nil {
@@ -421,6 +453,12 @@ type messageSendRequest struct {
 	// Agent is the sending agent. On a channel several agents share, its name
 	// prefixes the text so people can tell who replied.
 	Agent string `json:"agent,omitempty"`
+	// Async and DeliveryMode opt this one send into the durable outbox.
+	// Empty leaves the configuration default, which is synchronous.
+	Async        bool   `json:"async,omitempty"`
+	DeliveryMode string `json:"delivery_mode,omitempty"`
+	DedupeKey    string `json:"dedupe_key,omitempty"`
+	Urgent       bool   `json:"urgent,omitempty"`
 }
 
 type messageSendResponse struct {
@@ -431,6 +469,8 @@ type messageSendResponse struct {
 	ChannelID   string `json:"channel_id,omitempty"`
 	ChannelName string `json:"channel_name,omitempty"`
 	MessageTS   string `json:"message_ts,omitempty"`
+	ID          string `json:"id,omitempty"`
+	Deduped     bool   `json:"deduped,omitempty"`
 	Error       string `json:"error,omitempty"`
 }
 
@@ -453,6 +493,8 @@ func (s *Server) handleMessageSend(w http.ResponseWriter, r *http.Request) {
 	request.ThreadTS = strings.TrimSpace(request.ThreadTS)
 	request.ReceiverID = strings.TrimSpace(request.ReceiverID)
 	request.Agent = strings.TrimSpace(request.Agent)
+	request.DeliveryMode = strings.ToLower(strings.TrimSpace(request.DeliveryMode))
+	request.DedupeKey = strings.TrimSpace(request.DedupeKey)
 	images := make([]string, 0, len(request.Images))
 	for _, path := range request.Images {
 		if trimmed := strings.TrimSpace(path); trimmed != "" {
@@ -496,6 +538,26 @@ func (s *Server) handleMessageSend(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.messageBus == nil {
 		writeJSON(w, http.StatusServiceUnavailable, messageSendResponse{Status: "error", Error: "message bus unavailable"})
+		return
+	}
+	// The default stays a synchronous send so an immediate reply is not queued.
+	// Dedupe keys only exist on the outbox, so a key selects it unless the
+	// caller explicitly asked for the synchronous path.
+	async := request.Async
+	if request.DedupeKey != "" {
+		if request.DeliveryMode == configv2.DeliverySync {
+			writeJSON(w, http.StatusBadRequest, messageSendResponse{Status: "error", Error: "dedupe_key requires delivery_mode outbox"})
+			return
+		}
+		async = true
+	}
+	useOutbox, err := outbox.UseQueue(s.config.DeliveryMode, async, request.DeliveryMode)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, messageSendResponse{Status: "error", Error: err.Error()})
+		return
+	}
+	if useOutbox {
+		s.enqueueOutbox(w, request)
 		return
 	}
 	result, err := s.messageBus.PublishOutbound(r.Context(), request.Channel, channels.OutboundMessage{

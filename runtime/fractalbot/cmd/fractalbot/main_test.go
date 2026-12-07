@@ -331,9 +331,11 @@ func TestRunMessageSend(t *testing.T) {
 	configPath := writeMinimalConfig(t)
 	original := messageSendFn
 	originalWithReceiver := messageSendWithReceiverFn
+	originalExtras := messageSendExtrasFn
 	t.Cleanup(func() {
 		messageSendFn = original
 		messageSendWithReceiverFn = originalWithReceiver
+		messageSendExtrasFn = originalExtras
 	})
 
 	t.Run("success", func(t *testing.T) {
@@ -514,6 +516,36 @@ func TestRunMessageSend(t *testing.T) {
 		}
 		if !called {
 			t.Fatalf("expected message send function to be called")
+		}
+	})
+
+	t.Run("async outbox", func(t *testing.T) {
+		syncCalled := false
+		messageSendFn = func(ctx context.Context, cfg *configv2.Config, channel string, to string, text string, threadTS string, images []string) error {
+			syncCalled = true
+			return nil
+		}
+		var got messageExtras
+		messageSendExtrasFn = func(ctx context.Context, cfg *configv2.Config, channel string, to string, text string, threadTS string, images []string, receiverID, agent string, extras messageExtras) (messageSendOutcome, error) {
+			got = extras
+			if channel != "telegram" || to != "1" || text != "queued" || !extras.Async || extras.DedupeKey != "alert-1" || !extras.Urgent {
+				t.Fatalf("unexpected outbox send: channel=%s to=%s text=%q extras=%+v", channel, to, text, extras)
+			}
+			return messageSendOutcome{Status: "queued", ID: "abc"}, nil
+		}
+		var buf bytes.Buffer
+		code := runWithContext(context.Background(), []string{
+			"--config", configPath,
+			"message", "send",
+			"--channel", "telegram",
+			"--to", "1",
+			"--text", "queued",
+			"--async",
+			"--dedupe-key", "alert-1",
+			"--urgent",
+		}, &buf)
+		if code != 0 || syncCalled || !strings.Contains(buf.String(), "Message queued via telegram to 1 (id abc)") {
+			t.Fatalf("code=%d sync=%t output=%q extras=%+v", code, syncCalled, buf.String(), got)
 		}
 	})
 

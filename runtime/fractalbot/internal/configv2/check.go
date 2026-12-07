@@ -94,6 +94,7 @@ func (r Report) Write(w io.Writer) {
 	fmt.Fprintf(w, "Configuration: %s\n", cfg.Path)
 	fmt.Fprintf(w, "Data directory: %s\n", paths.Root())
 	fmt.Fprintf(w, "Gateway: %s:%d\n", cfg.Gateway.Bind, cfg.Gateway.Port)
+	fmt.Fprintf(w, "Delivery: %s\n", cfg.DeliveryMode)
 
 	fmt.Fprintln(w, "\nChannels:")
 	for _, inst := range cfg.ChannelList() {
@@ -142,7 +143,7 @@ func (r Report) Write(w io.Writer) {
 	}
 
 	fmt.Fprintln(w, "\nState files:")
-	fmt.Fprintf(w, "  schedules %s\n  selections %s\n", paths.Schedules(), paths.Selections())
+	fmt.Fprintf(w, "  schedules %s\n  selections %s\n  outbox %s\n", paths.Schedules(), paths.Selections(), paths.Outbox())
 	for _, inst := range cfg.ChannelList() {
 		fmt.Fprintf(w, "  %s %s\n", inst.Ref, paths.ChannelState(inst.Type, inst.Name))
 	}

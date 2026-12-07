@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/secrets"
 )
@@ -111,8 +112,51 @@ func TestParseLocalConfig(t *testing.T) {
 	paths := cfg.Paths()
 	if paths.Inbox("xiaoyi-desktop") != filepath.Join(f.home, ".fractalbot", "inbox", "xiaoyi-desktop") ||
 		paths.ChannelState("feishu", "xiaoyi") != filepath.Join(f.home, ".fractalbot", "state", "channels", "feishu-xiaoyi.json") ||
-		paths.Timers() != filepath.Join(f.home, ".fractalbot", "timers") {
-		t.Fatalf("derived paths: %s %s %s", paths.Inbox("xiaoyi-desktop"), paths.ChannelState("feishu", "xiaoyi"), paths.Timers())
+		paths.Timers() != filepath.Join(f.home, ".fractalbot", "timers") ||
+		paths.Outbox() != filepath.Join(f.home, ".fractalbot", "outbox") {
+		t.Fatalf("derived paths: inbox=%s channel=%s timers=%s outbox=%s", paths.Inbox("xiaoyi-desktop"), paths.ChannelState("feishu", "xiaoyi"), paths.Timers(), paths.Outbox())
+	}
+	if cfg.DeliveryMode != DeliverySync || cfg.Outbox.MaxAttempts != DefaultOutboxMaxAttempts {
+		t.Fatalf("delivery defaults: %+v", cfg.Outbox)
+	}
+}
+
+func TestOutboxAndQuietHoursConfig(t *testing.T) {
+	f := newFixture(t, "darwin")
+	extra := `
+deliveryMode: outbox
+outbox:
+  maxAttempts: 4
+  baseDelay: 100ms
+  maxDelay: 2s
+quietHours:
+  - channel: telegram
+    agent: xiaoyi
+    timezone: Asia/Shanghai
+    start: "22:00"
+    end: "08:00"
+`
+	cfg, err := Parse([]byte(localConfig+extra), f.platform)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DeliveryMode != DeliveryOutbox || cfg.Outbox.MaxAttempts != 4 || len(cfg.QuietHours) != 1 || cfg.QuietHours[0].Channel != "telegram" {
+		t.Fatalf("parsed delivery: mode=%s outbox=%+v quiet=%+v", cfg.DeliveryMode, cfg.Outbox, cfg.QuietHours)
+	}
+	attempts, base, maxDelay := cfg.OutboxRetry()
+	if attempts != 4 || base != 100*time.Millisecond || maxDelay != 2*time.Second {
+		t.Fatalf("retry budget: %d %s %s", attempts, base, maxDelay)
+	}
+	for _, extra := range []string{
+		"\ndeliveryMode: queue\n",
+		"\noutbox: {maxAttempts: 4, baseDelay: 2s, maxDelay: 1s}\n",
+		"\nquietHours: [{agent: nobody, start: \"22:00\", end: \"08:00\"}]\n",
+		"\nquietHours: [{channel: telegram.main, start: \"25:00\", end: \"08:00\"}]\n",
+		"\nquietHours: [{start: \"09:00\", end: \"09:00\"}]\n",
+	} {
+		if _, err := Parse([]byte(localConfig+extra), f.platform); err == nil {
+			t.Fatalf("accepted invalid config %q", extra)
+		}
 	}
 }
 

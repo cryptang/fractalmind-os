@@ -274,6 +274,23 @@ func mcpTools(nonDestructive bool) []mcpToolDef {
 						"items":       map[string]any{"type": "string"},
 						"description": "Optional local image file paths to attach (non-SVG).",
 					},
+					"async": map[string]any{
+						"type":        "boolean",
+						"description": "Queue the send on the durable outbox instead of delivering immediately. The default stays synchronous.",
+					},
+					"delivery_mode": map[string]any{
+						"type":        "string",
+						"enum":        []string{"sync", "outbox"},
+						"description": "sync sends immediately. outbox queues with retry, dedupe, and quiet hours.",
+					},
+					"dedupe_key": map[string]any{
+						"type":        "string",
+						"description": "Idempotency key. The same key is not delivered to the channel twice.",
+					},
+					"urgent": map[string]any{
+						"type":        "boolean",
+						"description": "Deliver during quiet hours. Only applies to outbox sends.",
+					},
 				},
 				"required": []string{"channel", "to", "text"},
 			},
@@ -358,13 +375,17 @@ func executeMCPTool(ctx context.Context, cfg *configv2.Config, name string, rawA
 	switch name {
 	case "fractalbot_send_message":
 		var args struct {
-			Channel    string   `json:"channel"`
-			To         string   `json:"to"`
-			Text       string   `json:"text"`
-			ReceiverID string   `json:"receiver_id"`
-			ThreadTS   string   `json:"thread_ts"`
-			Agent      string   `json:"agent"`
-			Images     []string `json:"images"`
+			Channel      string   `json:"channel"`
+			To           string   `json:"to"`
+			Text         string   `json:"text"`
+			ReceiverID   string   `json:"receiver_id"`
+			ThreadTS     string   `json:"thread_ts"`
+			Agent        string   `json:"agent"`
+			Images       []string `json:"images"`
+			Async        bool     `json:"async"`
+			DeliveryMode string   `json:"delivery_mode"`
+			DedupeKey    string   `json:"dedupe_key"`
+			Urgent       bool     `json:"urgent"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return mcpToolError(fmt.Sprintf("invalid arguments: %v", err))
@@ -392,8 +413,64 @@ func executeMCPTool(ctx context.Context, cfg *configv2.Config, name string, rawA
 		if text == "" && len(images) == 0 {
 			return mcpToolError("text or images is required")
 		}
+		extras := messageExtras{
+			Async:        args.Async,
+			DeliveryMode: strings.ToLower(strings.TrimSpace(args.DeliveryMode)),
+			DedupeKey:    strings.TrimSpace(args.DedupeKey),
+			Urgent:       args.Urgent,
+		}
+		if extras.DedupeKey != "" {
+			if extras.DeliveryMode == configv2.DeliverySync {
+				return mcpToolError("dedupe_key requires delivery_mode outbox")
+			}
+			extras.Async = true
+		}
+		if cfg != nil && strings.EqualFold(cfg.DeliveryMode, configv2.DeliveryOutbox) && extras.DeliveryMode != configv2.DeliverySync {
+			extras.Async = true
+		}
+		if extras.Async && extras.DeliveryMode == configv2.DeliverySync {
+			return mcpToolError("async conflicts with delivery_mode sync")
+		}
 		sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
+		if extras.Async || extras.DeliveryMode == configv2.DeliveryOutbox {
+			outcome, err := messageSendExtrasFn(
+				sendCtx,
+				cfg,
+				channel,
+				to,
+				args.Text,
+				strings.TrimSpace(args.ThreadTS),
+				images,
+				strings.TrimSpace(args.ReceiverID),
+				strings.TrimSpace(args.Agent),
+				extras,
+			)
+			if err != nil {
+				return mcpToolError(err.Error())
+			}
+			switch outcome.Status {
+			case "queued":
+				note := ""
+				if outcome.Deduped {
+					note = " (duplicate suppressed)"
+				}
+				return mcpCallToolResult{
+					Content: []mcpTextContent{{Type: "text", Text: fmt.Sprintf("queued %s message to %s id %s%s", channel, to, outcome.ID, note)}},
+				}
+			case "dead":
+				return mcpToolError("outbox entry is dead")
+			default:
+				if outcome.Deduped {
+					return mcpCallToolResult{
+						Content: []mcpTextContent{{Type: "text", Text: fmt.Sprintf("already delivered %s message to %s id %s", channel, to, outcome.ID)}},
+					}
+				}
+				return mcpCallToolResult{
+					Content: []mcpTextContent{{Type: "text", Text: fmt.Sprintf("sent %s message to %s", channel, to)}},
+				}
+			}
+		}
 		err := messageSendWithReceiverFn(
 			sendCtx,
 			cfg,

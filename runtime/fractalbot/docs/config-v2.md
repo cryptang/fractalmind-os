@@ -9,7 +9,7 @@ FractalBot's configuration has four concepts:
 | Runtime | `runtimes` | How to deliver: tuning for Claude Desktop, Codex App, DeepSeek Harness and agent-manager |
 | Schedule | `schedules.jobs.<id>` | When to wake an agent, and with what prompt |
 
-The file holds no secret values and no runtime data paths. Secrets are `secret:<name>` references resolved on each machine. Inboxes, deduplication records, polling offsets and schedule state live under `dataDir` at fixed paths.
+The file holds no secret values and no runtime data paths. Secrets are `secret:<name>` references resolved on each machine. Inboxes, deduplication records, polling offsets, schedule state and the optional outbox live under `dataDir` at fixed paths.
 
 Version 1 files are not loaded. `fractalbot config check` names the version 2 replacement for each version 1 field it finds (see [Rewriting a version 1 file](#rewriting-a-version-1-file)).
 
@@ -121,6 +121,37 @@ On a channel bound to one agent, that agent receives every message. On a shared 
 `/who` replies with the current receiver and the agents on the channel. Only agents bound to the channel can be chosen.
 
 When several agents share a channel, an agent replies with `fractalbot message send --agent <name>`. The gateway then prefixes the text with `[name]`.
+
+## Outbound delivery
+
+Replies are sent synchronously. That path is unchanged: the gateway calls the channel and returns when the channel accepts the message.
+
+Proactive notifications can opt into a durable outbox instead. The queue is `<dataDir>/outbox/` (`~/.fractalbot/outbox/` when `dataDir` is `~/.fractalbot`). A background dispatcher delivers due entries in the order they were queued. Enable it per send, or for every send API call:
+
+- `fractalbot message send --async` (with optional `--dedupe-key` and `--urgent`)
+- HTTP `POST /api/v1/message/send` fields `async`, `delivery_mode` (`sync` or `outbox`), `dedupe_key`, `urgent`
+- MCP `fractalbot_send_message` with the same fields
+- `deliveryMode: outbox` in this file, so sends use the queue unless a request sets `delivery_mode: sync`
+
+`dedupe_key` is remembered after a successful send and after a dead letter. A later send with the same key does not call the channel again.
+
+A transient channel error such as HTTP 502 is retried with exponential backoff (`outbox.baseDelay`, capped at `outbox.maxDelay`, default 500ms and 8s). After `outbox.maxAttempts` failures (default 5) the entry is moved to `<dataDir>/outbox/dead/` and `last_error` records why. A permanent error, such as unauthorized, is dead-lettered on the first failure. Entries still pending or claimed when the process stops are loaded again on the next start.
+
+`quietHours` holds non-urgent queued notifications until the window ends, then releases them in queue order. A window may name a channel (`telegram` or `telegram.main`), an agent, or both. Empty channel and agent apply to every queued send. `start` and `end` are `HH:MM` in the window's time zone, or the file's `timezone` when the window omits it. A window that passes midnight, such as 22:00–08:00, runs until `end` the next morning. `urgent: true` (or `--urgent`) is sent during the window.
+
+```yaml
+deliveryMode: sync          # sync (default) or outbox
+outbox:
+  maxAttempts: 5
+  baseDelay: 500ms
+  maxDelay: 8s
+quietHours:
+  - channel: telegram.main
+    agent: xiaoyi
+    timezone: Asia/Shanghai
+    start: "22:00"
+    end: "08:00"
+```
 
 ## Agents
 
@@ -314,6 +345,8 @@ The gateway resolves secrets at startup and keeps them only in memory.
 ├── state/channels/<type>-<name>.json  deduplication, polling offset or cursor
 ├── state/selections.json           /use choices
 ├── state/schedules.json            schedule state and reported outcomes
+├── outbox/                         durable notification queue
+│   └── dead/                       entries that will not be retried
 └── secrets/                        the file store
 ```
 
