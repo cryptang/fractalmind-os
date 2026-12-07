@@ -189,6 +189,13 @@ fractalbot relay --agent gemini
 
 The relay switches to the pinned conversation in the background, waits while Gemini is generating a response (`stop_button` active) or while the composer contains an unsent draft, writes the prompt directly via `AXValue`, presses `send_button`, and verifies submission before archiving the envelope to `done/`.
 
+Because Gemini.app's `run_command` sandbox blocks loopback TCP (`127.0.0.1:18789`), register FractalBot's built-in stdio MCP server in Gemini.app's **Customize → Local MCP Servers** so the agent can send outbound replies without relaxing its shell sandbox:
+
+- **Command**: `/path/to/fractalbot`
+- **Args**: `mcp` (or `--config /path/to/config.yaml mcp`)
+
+This exposes `fractalbot_send_message` and `fractalbot_gateway_health` over standard MCP JSON-RPC 2.0 stdio.
+
 ## Schedules
 
 | Field | Notes |

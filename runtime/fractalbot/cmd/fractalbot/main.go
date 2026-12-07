@@ -145,6 +145,9 @@ func runWithContext(ctx context.Context, args []string, out io.Writer) int {
 	if isV2Command(fs.Args()) {
 		return runV2Command(*configPath, fs.Args(), out)
 	}
+	if len(fs.Args()) > 0 && strings.EqualFold(strings.TrimSpace(fs.Args()[0]), "mcp") {
+		return runMCPCommand(ctx, strings.TrimSpace(*configPath), *portOverride, fs.Args()[1:], out)
+	}
 
 	p := v2Platform()
 	path := strings.TrimSpace(*configPath)
@@ -583,7 +586,11 @@ func sendMessageWithReceiverViaGatewayAPI(ctx context.Context, cfg *configv2.Con
 	}
 	request.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	// Bypass HTTP_PROXY/HTTPS_PROXY for loopback gateway API requests.
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: nil},
+		Timeout:   10 * time.Second,
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return fmt.Errorf("request %s failed: %w", endpoint, err)
@@ -676,7 +683,11 @@ func callHeartbeatJobAPI(ctx context.Context, cfg *configv2.Config, method, jobI
 		request.Header.Set("Content-Type", "application/json")
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	// Bypass HTTP_PROXY/HTTPS_PROXY for loopback gateway API requests.
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: nil},
+		Timeout:   10 * time.Second,
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return fmt.Errorf("request %s failed: %w", endpoint, err)
