@@ -267,6 +267,8 @@ func runCommand(ctx context.Context, cfg *configv2.Config, args []string, out io
 		return runFileCommand(ctx, cfg, args[1:], out, logger)
 	case "heartbeat":
 		return runHeartbeatCommand(ctx, cfg, args[1:], out, logger)
+	case "followup":
+		return runFollowupCommand(ctx, cfg, args[1:], out, logger)
 	case "relay":
 		return runRelayCommand(ctx, cfg, args[1:], out, logger)
 	case "service":

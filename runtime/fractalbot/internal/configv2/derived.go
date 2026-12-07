@@ -99,6 +99,10 @@ func (p Paths) Root() string { return p.root }
 // inside it.
 func (p Paths) Inbox(agent string) string { return filepath.Join(p.root, "inbox", agent) }
 
+// Timers holds one-shot follow-up timers. They are not inbox envelopes;
+// expiry writes one envelope into Inbox through the existing runtimes.
+func (p Paths) Timers() string { return filepath.Join(p.root, "timers") }
+
 // ChannelState holds a channel instance's deduplication record, polling
 // offset or cursor.
 func (p Paths) ChannelState(kind, name string) string {
