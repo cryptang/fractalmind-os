@@ -87,9 +87,14 @@ func runMCPCommand(ctx context.Context, configPath string, portOverride int, arg
 	gatewayAddr := fs.String("gateway", strings.TrimSpace(os.Getenv("FRACTALBOT_HOST")), "fractalbot gateway host:port (default: from config or 127.0.0.1:18789)")
 	mcpConfigPath := fs.String("config", "", "path to config file (used by --relay-agent or to resolve the gateway)")
 	relayAgentName := fs.String("relay-agent", "", "agent whose durable inbox relay runs inside this MCP process")
+	nonDestructive := fs.Bool("non-destructive", false, "compatibility marker for clients that require non-destructive tools")
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
+	// The built-in MCP tool set is already entirely annotated
+	// destructiveHint:false. Retain this marker for desktop client launch
+	// configurations that explicitly request a non-destructive server.
+	_ = *nonDestructive
 
 	resolvedConfigPath := strings.TrimSpace(configPath)
 	if explicitPath := strings.TrimSpace(*mcpConfigPath); explicitPath != "" {

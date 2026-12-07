@@ -73,7 +73,7 @@ func TestRunMCPStdioLifecycleAndTools(t *testing.T) {
 	mcpStdin = strings.NewReader(inputLines)
 	mcpStdout = &stdout
 
-	code := runWithContext(context.Background(), []string{"mcp", "--gateway", "127.0.0.1:19999"}, &stderr)
+	code := runWithContext(context.Background(), []string{"mcp", "--non-destructive", "--gateway", "127.0.0.1:19999"}, &stderr)
 	if code != 0 {
 		t.Fatalf("code=%d stderr=%q", code, stderr.String())
 	}
