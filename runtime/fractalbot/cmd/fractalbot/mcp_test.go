@@ -7,13 +7,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/configv2"
-	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/pkg/localruntime"
 )
 
 func TestRunMCPStdioLifecycleAndTools(t *testing.T) {
@@ -105,7 +103,7 @@ func TestRunMCPStdioLifecycleAndTools(t *testing.T) {
 	}
 	sendTool := tools[0].(map[string]any)
 	sendAnn := sendTool["annotations"].(map[string]any)
-	if sendAnn["destructiveHint"] != true || sendAnn["readOnlyHint"] != false {
+	if sendAnn["destructiveHint"] != false || sendAnn["readOnlyHint"] != false {
 		t.Fatalf("unexpected send annotations: %#v", sendAnn)
 	}
 	healthTool := tools[1].(map[string]any)
@@ -217,68 +215,6 @@ func TestFetchGatewayHealthViaAPI(t *testing.T) {
 	got, err := fetchGatewayHealthViaAPI(context.Background(), cfg)
 	if err != nil || got != `{"status":"ok"}` {
 		t.Fatalf("got=%q err=%v", got, err)
-	}
-}
-
-func TestRunMCPRelayAgentUsesMCPConfigAndKeepsStdoutJSONOnly(t *testing.T) {
-	origIn, origOut := mcpStdin, mcpStdout
-	origRelay := geminiAppRelayFn
-	t.Cleanup(func() {
-		mcpStdin, mcpStdout = origIn, origOut
-		geminiAppRelayFn = origRelay
-	})
-
-	temp := t.TempDir()
-	workspace := filepath.Join(temp, "workspace")
-	if err := os.Mkdir(workspace, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	configPath := filepath.Join(temp, "relay.yaml")
-	config := "version: 2\n" +
-		"dataDir: " + filepath.Join(temp, "data") + "\n" +
-		"agents:\n" +
-		"  xiaoyi:\n" +
-		"    workspace: " + workspace + "\n" +
-		"    runtime: geminiApp\n" +
-		"    session: c_4fcabbb81f125e5f\n"
-	if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	called := make(chan localruntime.GeminiAppRelayOptions, 1)
-	geminiAppRelayFn = func(ctx context.Context, opts localruntime.GeminiAppRelayOptions) error {
-		opts.Logf("relay diagnostic must use stderr")
-		called <- opts
-		<-ctx.Done()
-		return nil
-	}
-
-	mcpStdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}` + "\n")
-	var stdout, stderr bytes.Buffer
-	mcpStdout = &stdout
-	if code := runWithContext(context.Background(), []string{"mcp", "--relay-agent", "xiaoyi", "--config", configPath}, &stderr); code != 0 {
-		t.Fatalf("code=%d stderr=%q", code, stderr.String())
-	}
-
-	select {
-	case opts := <-called:
-		wantInbox := filepath.Join(temp, "data", "inbox", "xiaoyi")
-		if opts.Inbox != wantInbox || opts.Session != "c_4fcabbb81f125e5f" {
-			t.Fatalf("unexpected relay options: %#v", opts)
-		}
-	default:
-		t.Fatal("relay agent was not started")
-	}
-	if !strings.Contains(stderr.String(), "relay diagnostic must use stderr") {
-		t.Fatalf("relay diagnostic was not written to stderr: %q", stderr.String())
-	}
-	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
-	if len(lines) != 1 {
-		t.Fatalf("stdout contains non-JSON-RPC output: %q", stdout.String())
-	}
-	var response mcpResponse
-	if err := json.Unmarshal([]byte(lines[0]), &response); err != nil || response.Result == nil {
-		t.Fatalf("stdout must contain only an MCP response: response=%#v err=%v", response, err)
 	}
 }
 

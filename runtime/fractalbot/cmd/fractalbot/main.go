@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -203,6 +204,14 @@ func runGateway(ctx context.Context, cfg *configv2.Config, out io.Writer, logger
 		logger.Printf("failed to initialize gateway: %v", err)
 		return 1
 	}
+	// Embedded Gemini relays share the gateway lifetime, but run independently
+	// so a busy Gemini conversation cannot delay channel polling or delivery.
+	relayCtx, cancelRelays := context.WithCancel(ctx)
+	waitRelays := startEmbeddedGeminiAppRelays(relayCtx, cfg, logger)
+	defer func() {
+		cancelRelays()
+		waitRelays()
+	}()
 	if err := server.Start(ctx); err != nil {
 		logger.Printf("gateway error: %v", err)
 		if err := server.Stop(); err != nil {
@@ -215,6 +224,38 @@ func runGateway(ctx context.Context, cfg *configv2.Config, out io.Writer, logger
 		return 1
 	}
 	return 0
+}
+
+// startEmbeddedGeminiAppRelays starts one durable relay per geminiApp agent
+// when configured. Its returned function waits for all relays to release their
+// inbox locks; callers must cancel ctx before invoking it.
+func startEmbeddedGeminiAppRelays(ctx context.Context, cfg *configv2.Config, logger *log.Logger) func() {
+	if cfg == nil || !cfg.Runtimes.GeminiApp.EmbeddedRelay {
+		return func() {}
+	}
+
+	var wg sync.WaitGroup
+	for name, agent := range cfg.Agents {
+		if agent.Runtime != configv2.RuntimeGeminiApp {
+			continue
+		}
+		name, agent := name, agent
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := geminiAppRelayFn(ctx, localruntime.GeminiAppRelayOptions{
+				Inbox:           cfg.Paths().Inbox(name),
+				Session:         agent.Session,
+				BundleID:        cfg.Runtimes.GeminiApp.BundleID,
+				DeliveryTimeout: time.Duration(cfg.Runtimes.GeminiApp.DeliveryTimeoutSeconds) * time.Second,
+				Logf:            logger.Printf,
+			})
+			if err != nil && !errors.Is(err, context.Canceled) {
+				logger.Printf("geminiApp embedded relay for %s stopped: %v", name, err)
+			}
+		}()
+	}
+	return wg.Wait
 }
 
 func runCommand(ctx context.Context, cfg *configv2.Config, args []string, out io.Writer, logger *log.Logger) int {

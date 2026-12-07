@@ -453,7 +453,7 @@ agents:
 	if err != nil {
 		t.Fatalf("darwin Parse: %v", err)
 	}
-	if cfg.Runtimes.GeminiApp.BundleID != "com.google.GeminiMacOS.beta" || cfg.Runtimes.GeminiApp.DeliveryTimeoutSeconds != 45 {
+	if cfg.Runtimes.GeminiApp.BundleID != "com.google.GeminiMacOS.beta" || cfg.Runtimes.GeminiApp.DeliveryTimeoutSeconds != 45 || cfg.Runtimes.GeminiApp.EmbeddedRelay {
 		t.Fatalf("runtimes.geminiApp: %+v", cfg.Runtimes.GeminiApp)
 	}
 	if cfg.Agents["gemini"].Session != convID {
@@ -468,8 +468,13 @@ agents:
 	}
 	var out bytes.Buffer
 	rep.Write(&out)
-	if !strings.Contains(out.String(), "Gemini App conversation "+convID) {
+	if !strings.Contains(out.String(), "Gemini App conversation "+convID) || !strings.Contains(out.String(), "embeddedRelay false") {
 		t.Fatalf("report missing geminiApp session:\n%s", out.String())
+	}
+
+	embedded, err := Parse([]byte(strings.Replace(raw, "deliveryTimeoutSeconds: 45", "deliveryTimeoutSeconds: 45\n    embeddedRelay: true", 1)), f.platform)
+	if err != nil || !embedded.Runtimes.GeminiApp.EmbeddedRelay {
+		t.Fatalf("embeddedRelay Parse: cfg=%+v err=%v", embedded, err)
 	}
 
 	// Non-macOS platforms are rejected.

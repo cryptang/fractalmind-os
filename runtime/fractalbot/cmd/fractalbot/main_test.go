@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -235,6 +236,72 @@ func TestRunRelayGeminiApp(t *testing.T) {
 	buf.Reset()
 	if code := runWithContext(context.Background(), []string{"--config", configPath, "relay", "--agent", "gemini"}, &buf); code != 0 || !strings.Contains(buf.String(), "already consumes") {
 		t.Fatalf("already running: code=%d output=%q", code, buf.String())
+	}
+}
+
+func TestStartEmbeddedGeminiAppRelays(t *testing.T) {
+	original := geminiAppRelayFn
+	t.Cleanup(func() { geminiAppRelayFn = original })
+
+	cfg := &configv2.Config{
+		DataDir: t.TempDir(),
+		Runtimes: configv2.Runtimes{GeminiApp: configv2.GeminiAppRuntime{
+			BundleID:               "com.google.GeminiMacOS.beta",
+			DeliveryTimeoutSeconds: 45,
+		}},
+		Agents: map[string]configv2.Agent{
+			"one":   {Runtime: configv2.RuntimeGeminiApp, Session: "c_0123456789abcdef"},
+			"two":   {Runtime: configv2.RuntimeGeminiApp, Session: "c_abcdef0123456789"},
+			"other": {Runtime: configv2.RuntimeClaudeDesktop},
+		},
+	}
+	logger := log.New(io.Discard, "", 0)
+	called := make(chan localruntime.GeminiAppRelayOptions, 2)
+	geminiAppRelayFn = func(ctx context.Context, opts localruntime.GeminiAppRelayOptions) error {
+		called <- opts
+		<-ctx.Done()
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	wait := startEmbeddedGeminiAppRelays(ctx, cfg, logger)
+	select {
+	case <-called:
+		t.Fatal("embedded relay started while disabled")
+	case <-time.After(25 * time.Millisecond):
+	}
+	wait()
+
+	cfg.Runtimes.GeminiApp.EmbeddedRelay = true
+	wait = startEmbeddedGeminiAppRelays(ctx, cfg, logger)
+	seen := map[string]bool{}
+	for range 2 {
+		select {
+		case opts := <-called:
+			if opts.BundleID != "com.google.GeminiMacOS.beta" || opts.DeliveryTimeout != 45*time.Second || opts.Logf == nil {
+				t.Fatalf("unexpected embedded relay options: %#v", opts)
+			}
+			seen[opts.Inbox] = true
+		case <-time.After(time.Second):
+			t.Fatal("embedded relays did not start")
+		}
+	}
+	for _, name := range []string{"one", "two"} {
+		if !seen[cfg.Paths().Inbox(name)] {
+			t.Fatalf("missing embedded relay for %s: %#v", name, seen)
+		}
+	}
+
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("embedded relays did not stop with the gateway context")
 	}
 }
 

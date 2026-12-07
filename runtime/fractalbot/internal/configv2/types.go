@@ -226,6 +226,9 @@ type GeminiAppRuntime struct {
 	// `com.google.GeminiMacOS`.
 	BundleID               string `yaml:"bundleId,omitempty"`
 	DeliveryTimeoutSeconds int    `yaml:"deliveryTimeoutSeconds,omitempty"`
+	// EmbeddedRelay makes the gateway run a relay for every geminiApp agent.
+	// It defaults to false so standalone `fractalbot relay` remains supported.
+	EmbeddedRelay bool `yaml:"embeddedRelay,omitempty"`
 }
 
 // DeepSeekHarnessRuntime delivers to an explicitly configured DeepSeek Harness

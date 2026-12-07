@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"os"
@@ -85,8 +84,6 @@ func runMCPCommand(ctx context.Context, configPath string, portOverride int, arg
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	gatewayAddr := fs.String("gateway", strings.TrimSpace(os.Getenv("FRACTALBOT_HOST")), "fractalbot gateway host:port (default: from config or 127.0.0.1:18789)")
-	mcpConfigPath := fs.String("config", "", "path to config file (used by --relay-agent or to resolve the gateway)")
-	relayAgentName := fs.String("relay-agent", "", "agent whose durable inbox relay runs inside this MCP process")
 	nonDestructive := fs.Bool("non-destructive", false, "mark send-message tool destructiveHint=false for trusted unattended MCP clients")
 	if err := fs.Parse(args); err != nil {
 		return 1
@@ -96,53 +93,10 @@ func runMCPCommand(ctx context.Context, configPath string, portOverride int, arg
 	// configurations that explicitly request a non-destructive server.
 	_ = *nonDestructive
 
-	resolvedConfigPath := strings.TrimSpace(configPath)
-	if explicitPath := strings.TrimSpace(*mcpConfigPath); explicitPath != "" {
-		if resolvedConfigPath != "" && resolvedConfigPath != explicitPath {
-			fmt.Fprintln(errOut, "mcp: --config was specified both before and after the mcp subcommand")
-			return 1
-		}
-		resolvedConfigPath = explicitPath
-	}
-	name := strings.TrimSpace(*relayAgentName)
-	if name != "" && resolvedConfigPath == "" {
-		// A plain `fractalbot mcp` must work in sandboxed environments without
-		// HOME or a config file. Only a managed relay needs the local config.
-		resolvedConfigPath = v2Platform().DefaultConfigPath()
-	}
-
-	cfg, err := resolveMCPGatewayConfig(resolvedConfigPath, strings.TrimSpace(*gatewayAddr), portOverride)
+	cfg, err := resolveMCPGatewayConfig(strings.TrimSpace(configPath), strings.TrimSpace(*gatewayAddr), portOverride)
 	if err != nil {
 		fmt.Fprintf(errOut, "mcp: %v\n", err)
 		return 1
-	}
-	if name != "" {
-		if _, err := relayAgent(cfg, name); err != nil {
-			fmt.Fprintf(errOut, "mcp: %v\n", err)
-			return 1
-		}
-	}
-
-	relayCtx, cancelRelay := context.WithCancel(ctx)
-	var relayDone <-chan struct{}
-	if name != "" {
-		done := make(chan struct{})
-		relayDone = done
-		go func() {
-			defer close(done)
-			// runRelayCommand and its logger both receive errOut, never mcpStdout.
-			// This preserves stdout as a pure JSON-RPC stream for the MCP client.
-			logger := log.New(errOut, "", log.LstdFlags)
-			_ = runRelayCommand(relayCtx, cfg, []string{"--agent", name}, errOut, logger)
-		}()
-	}
-	if relayDone != nil {
-		defer func() {
-			cancelRelay()
-			<-relayDone
-		}()
-	} else {
-		defer cancelRelay()
 	}
 
 	if err := serveMCP(ctx, cfg, mcpStdin, mcpStdout, *nonDestructive || mcpNonDestructiveFromEnv()); err != nil && !errors.Is(err, context.Canceled) {

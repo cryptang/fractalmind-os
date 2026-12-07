@@ -140,7 +140,7 @@ An agent has one runtime. To send one workspace's messages to one runtime and it
 | `claudeDesktop` | Writes the agent's inbox `<dataDir>/inbox/<agent>/`. `fractalbot relay`, started inside the agent's Claude Desktop session, moves each envelope into that session. | `deliveryTimeoutSeconds` |
 | `codexApp` | Runs `codex queue --thread <session>` in the workspace. Codex's own queue holds the message until the thread is free. | `codex` (executable, default `codex` on PATH), `deliveryTimeoutSeconds` |
 | `antigravity` | Writes the agent's inbox `<dataDir>/inbox/<agent>/`. `fractalbot relay`, started as an Antigravity sidecar, forwards each envelope to `<session>` with `agentapi send-message`. | `agentapi` (executable, default `agentapi` on PATH), `deliveryTimeoutSeconds` |
-| `geminiApp` | macOS only. Writes the agent's inbox `<dataDir>/inbox/<agent>/`. `fractalbot relay` delivers each envelope to the pinned Gemini macOS App conversation via macOS Accessibility (`AXUIElement`) without activating the window or touching the clipboard. | `bundleId` (default `com.google.GeminiMacOS`), `deliveryTimeoutSeconds` |
+| `geminiApp` | macOS only. Writes the agent's inbox `<dataDir>/inbox/<agent>/`. `fractalbot relay` delivers each envelope to the pinned Gemini macOS App conversation via macOS Accessibility (`AXUIElement`) without activating the window or touching the clipboard. | `bundleId` (default `com.google.GeminiMacOS`), `deliveryTimeoutSeconds`, `embeddedRelay` (default `false`) |
 | `deepseekHarness` | Uses the DSH host bridge to resume the configured session and queue a valid user followup. A followup arriving during generation or compaction waits for the next turn. It has no durable queue while DSH is closed. | `bridgeSocket` (preferred private Unix socket), optional `cdpEndpoint` compatibility fallback, `targetSelector`, `deliveryTimeoutSeconds`, `completionTimeoutSeconds` (45 minutes by default after bridge acceptance) |
 | `agentManager` | Runs the workspace's agent-manager `assign <session>`. | `script` (default `.claude/skills/agent-manager/scripts/main.py`), `assignTimeoutSeconds`, `startIfMissing` |
 
@@ -205,11 +205,24 @@ For a `geminiApp` agent (macOS only):
 
 1. Grant **System Settings → Privacy & Security → Accessibility** to the `fractalbot` executable (or the terminal / launchd host running `fractalbot relay`).
 2. Pin a conversation in Gemini.app and set `session` to its `c_<hex>` conversation ID (matching the sidebar Accessibility identifier `sidebar.conversation.c_<hex>` or `c_` prefixed to the ID in the Gemini web URL `gemini.google.com/app/<hex>`).
-3. Run the relay while Gemini.app has an open window:
+3. Either run the relay while Gemini.app has an open window:
 
 ```sh
 fractalbot relay --agent gemini
 ```
+
+   Or let the long-running gateway own one relay for every `geminiApp` agent:
+
+```yaml
+runtimes:
+  geminiApp:
+    embeddedRelay: true # default false
+```
+
+   `embeddedRelay` keeps the relay in the gateway process, so it inherits the
+   gateway/launchd host's Accessibility permission and stops cleanly with the
+   gateway. The standalone `fractalbot relay --agent <name>` form remains
+   available when this setting is false.
 
 The relay switches to the pinned conversation in the background, waits while Gemini is generating a response (`stop_button` active) or while the composer contains an unsent draft, writes the prompt directly via `AXValue`, presses `send_button`, and verifies submission before archiving the envelope to `done/`.
 
