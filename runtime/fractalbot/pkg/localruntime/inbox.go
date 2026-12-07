@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -23,6 +24,7 @@ const MaxInboxFileBytes = 4 << 20
 // protocol.
 type Envelope struct {
 	ID            string       `json:"id"`
+	MessageID     string       `json:"message_id,omitempty"`
 	ReceivedAt    string       `json:"received_at"`
 	Source        string       `json:"source,omitempty"` // "heartbeat" for schedules
 	JobID         string       `json:"job_id,omitempty"`
@@ -136,9 +138,180 @@ func ReadInboxFile(path string) (Envelope, string, error) {
 }
 
 const (
-	relayDoneDir   = "done"
-	relayFailedDir = "failed"
+	relayDoneDir           = "done"
+	relayFailedDir         = "failed"
+	relayDedupeFile        = ".dedupe.json"
+	relayBatchCommitPrefix = ".batch-commit-"
+	dedupeIndexVersion     = 1
+	maxDedupeEntries       = 4096
+	defaultBatchWindow     = 250 * time.Millisecond
+	defaultMaxBatchSize    = 8
 )
+
+// BatchOptions controls how one relay groups pending chat messages. The zero
+// value enables the small default batch window. Set Disabled to deliver every
+// envelope separately.
+type BatchOptions struct {
+	BatchWindow  time.Duration
+	MaxBatchSize int
+	Disabled     bool
+}
+
+func (o BatchOptions) normalized() BatchOptions {
+	if o.Disabled {
+		return BatchOptions{Disabled: true}
+	}
+	if o.BatchWindow <= 0 {
+		o.BatchWindow = defaultBatchWindow
+	}
+	if o.MaxBatchSize <= 0 {
+		o.MaxBatchSize = defaultMaxBatchSize
+	}
+	return o
+}
+
+type dedupeState struct {
+	Version int      `json:"version"`
+	Keys    []string `json:"keys"`
+}
+
+// dedupeIndex is a bounded, persistent hot index. done/ remains the durable
+// source of truth: an index miss falls back to its archived envelopes.
+type dedupeIndex struct {
+	inbox string
+	keys  map[string]struct{}
+	order []string
+}
+
+func loadDedupeIndex(inbox string) (*dedupeIndex, error) {
+	index := &dedupeIndex{inbox: inbox, keys: map[string]struct{}{}}
+	path := filepath.Join(inbox, relayDedupeFile)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return index, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read relay dedupe index: %w", err)
+	}
+	var state dedupeState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return nil, fmt.Errorf("decode relay dedupe index: %w", err)
+	}
+	if state.Version > dedupeIndexVersion {
+		return nil, fmt.Errorf("relay dedupe index version %d is newer than %d", state.Version, dedupeIndexVersion)
+	}
+	for _, key := range state.Keys {
+		index.add(strings.TrimSpace(key))
+	}
+	return index, nil
+}
+
+func (d *dedupeIndex) add(key string) bool {
+	if key == "" {
+		return false
+	}
+	if _, exists := d.keys[key]; exists {
+		return false
+	}
+	d.keys[key] = struct{}{}
+	d.order = append(d.order, key)
+	for len(d.order) > maxDedupeEntries {
+		delete(d.keys, d.order[0])
+		d.order = d.order[1:]
+	}
+	return true
+}
+
+func (d *dedupeIndex) has(env Envelope) bool {
+	for _, key := range envelopeDedupeKeys(env) {
+		if _, ok := d.keys[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *dedupeIndex) remember(envelopes ...Envelope) error {
+	changed := false
+	for _, env := range envelopes {
+		for _, key := range envelopeDedupeKeys(env) {
+			changed = d.add(key) || changed
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return writeRelayJSON(d.inbox, relayDedupeFile, dedupeState{
+		Version: dedupeIndexVersion,
+		Keys:    d.order,
+	})
+}
+
+func envelopeDedupeKeys(env Envelope) []string {
+	keys := make([]string, 0, 2)
+	if id := strings.TrimSpace(env.ID); id != "" {
+		keys = append(keys, "envelope:"+id)
+	}
+	if id := strings.TrimSpace(env.MessageID); id != "" {
+		keys = append(keys, "message:"+strings.TrimSpace(env.Channel)+":"+id)
+	}
+	return keys
+}
+
+func (d *dedupeIndex) delivered(env Envelope) (bool, error) {
+	if d.has(env) {
+		return true, nil
+	}
+	want := map[string]struct{}{}
+	for _, key := range envelopeDedupeKeys(env) {
+		want[key] = struct{}{}
+	}
+	if len(want) == 0 {
+		return false, nil
+	}
+	entries, err := os.ReadDir(filepath.Join(d.inbox, relayDoneDir))
+	if err != nil {
+		return false, fmt.Errorf("read delivered envelopes: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		archived, _, err := ReadInboxFile(filepath.Join(d.inbox, relayDoneDir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		for _, key := range envelopeDedupeKeys(archived) {
+			if _, ok := want[key]; ok {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func writeRelayJSON(dir, name string, value any) error {
+	tmp, err := os.CreateTemp(dir, "."+name+"-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	enc := json.NewEncoder(tmp)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(value); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, filepath.Join(dir, name))
+}
 
 // relayLock records the relay that consumes an inbox: `<inbox>/.relay.lock/
 // owner.json`. A lock whose process (or, when set, messaging socket) is gone
@@ -187,15 +360,54 @@ func prepareRelayInbox(inbox string) error {
 	return nil
 }
 
-// drainInbox delivers queued envelopes in name order. A delivered envelope
-// moves to done/, an unreadable one to failed/; a delivery error stops the
-// pass and leaves the rest queued.
+// drainInbox delivers queued envelopes with default batching. It remains a
+// small compatibility wrapper for consumers that do not expose options.
 func drainInbox(inbox string, deliver func(prompt string) error, logf func(string, ...any)) (int, error) {
+	return drainInboxWithOptions(inbox, BatchOptions{}, deliver, logf)
+}
+
+type queuedEnvelope struct {
+	path    string
+	name    string
+	env     Envelope
+	prompt  string
+	aliases []*queuedEnvelope
+}
+
+type committedEnvelope struct {
+	QueueName string   `json:"queue_name"`
+	DoneName  string   `json:"done_name"`
+	Envelope  Envelope `json:"envelope"`
+}
+
+type batchCommit struct {
+	Version int                 `json:"version"`
+	Files   []committedEnvelope `json:"files"`
+}
+
+// drainInboxWithOptions moves pending envelopes into one agent session. It
+// first recovers a batch that was accepted by the session but interrupted
+// while moving files into done/. A delivery failure leaves every member of its
+// batch queued.
+func drainInboxWithOptions(inbox string, options BatchOptions, deliver func(prompt string) error, logf func(string, ...any)) (int, error) {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	deduper, err := loadDedupeIndex(inbox)
+	if err != nil {
+		return 0, err
+	}
+	n, err := recoverCommittedBatches(inbox, deduper)
+	if err != nil {
+		return n, err
+	}
+
 	entries, err := os.ReadDir(inbox)
 	if err != nil {
-		return 0, fmt.Errorf("read inbox: %w", err)
+		return n, fmt.Errorf("read inbox: %w", err)
 	}
-	n := 0
+	items := make([]*queuedEnvelope, 0, len(entries))
+	pending := map[string]*queuedEnvelope{}
 	for _, entry := range entries {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" || strings.HasPrefix(entry.Name(), ".") {
 			continue
@@ -212,24 +424,271 @@ func drainInbox(inbox string, deliver func(prompt string) error, logf func(strin
 			logf("relay ignored non-regular inbox entry %s", entry.Name())
 			continue
 		}
-		_, prompt, err := ReadInboxFile(path)
+		env, prompt, err := ReadInboxFile(path)
 		if err != nil {
-			if moveErr := os.Rename(path, filepath.Join(inbox, relayFailedDir, entry.Name())); moveErr != nil && !errors.Is(moveErr, os.ErrNotExist) {
+			if moveErr := moveToDirectory(path, filepath.Join(inbox, relayFailedDir), entry.Name()); moveErr != nil && !errors.Is(moveErr, os.ErrNotExist) {
 				return n, fmt.Errorf("quarantine invalid envelope: %w", moveErr)
 			}
 			logf("relay quarantined invalid envelope %s: %v", entry.Name(), err)
 			continue
 		}
-		if err := deliver(prompt); err != nil {
+		item := &queuedEnvelope{path: path, name: entry.Name(), env: env, prompt: prompt}
+		alreadyDelivered, err := deduper.delivered(env)
+		if err != nil {
 			return n, err
 		}
-		if err := os.Rename(path, filepath.Join(inbox, relayDoneDir, entry.Name())); err != nil {
-			return n, fmt.Errorf("archive delivered envelope: %w", err)
+		if alreadyDelivered {
+			if err := archiveKnownDuplicate(inbox, item, deduper); err != nil {
+				return n, err
+			}
+			n++
+			logf("relay skipped duplicate %s", entry.Name())
+			continue
 		}
-		n++
-		logf("relay delivered %s", entry.Name())
+
+		var primary *queuedEnvelope
+		for _, key := range envelopeDedupeKeys(env) {
+			if candidate := pending[key]; candidate != nil {
+				primary = candidate
+				break
+			}
+		}
+		if primary != nil {
+			primary.aliases = append(primary.aliases, item)
+			for _, key := range envelopeDedupeKeys(env) {
+				pending[key] = primary
+			}
+			continue
+		}
+		items = append(items, item)
+		for _, key := range envelopeDedupeKeys(env) {
+			pending[key] = item
+		}
+	}
+
+	options = options.normalized()
+	for len(items) > 0 {
+		batch, rest := nextBatch(items, options)
+		if err := deliver(batchPrompt(batch)); err != nil {
+			return n, err
+		}
+		if err := archiveDeliveredBatch(inbox, batch, deduper); err != nil {
+			return n, err
+		}
+		for _, item := range batch {
+			n += 1 + len(item.aliases)
+			logf("relay delivered %s", item.name)
+		}
+		items = rest
 	}
 	return n, nil
+}
+
+func nextBatch(items []*queuedEnvelope, options BatchOptions) ([]*queuedEnvelope, []*queuedEnvelope) {
+	first := items[0]
+	if options.Disabled {
+		return []*queuedEnvelope{first}, items[1:]
+	}
+	key := inboxBatchKey(first.env)
+	start, ok := envelopeTime(first.env)
+	if key == "" || !ok {
+		return []*queuedEnvelope{first}, items[1:]
+	}
+	batch := []*queuedEnvelope{first}
+	rest := make([]*queuedEnvelope, 0, len(items)-1)
+	for _, item := range items[1:] {
+		at, hasTime := envelopeTime(item.env)
+		if len(batch) < options.MaxBatchSize && hasTime && inboxBatchKey(item.env) == key && !at.Before(start) && at.Sub(start) <= options.BatchWindow {
+			batch = append(batch, item)
+			continue
+		}
+		rest = append(rest, item)
+	}
+	sort.SliceStable(batch, func(i, j int) bool {
+		left, _ := envelopeTime(batch[i].env)
+		right, _ := envelopeTime(batch[j].env)
+		if left.Equal(right) {
+			return batch[i].name < batch[j].name
+		}
+		return left.Before(right)
+	})
+	return batch, rest
+}
+
+func inboxBatchKey(env Envelope) string {
+	channel := strings.TrimSpace(env.Channel)
+	chatID := strings.TrimSpace(env.ChatID)
+	if channel == "" || chatID == "" || channel == "schedule" {
+		return ""
+	}
+	return strings.Join([]string{strings.TrimSpace(env.SelectedAgent), channel, chatID, strings.TrimSpace(env.ThreadTS)}, "\x00")
+}
+
+func envelopeTime(env Envelope) (time.Time, bool) {
+	parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(env.ReceivedAt))
+	return parsed, err == nil
+}
+
+func batchPrompt(batch []*queuedEnvelope) string {
+	if len(batch) == 1 {
+		return batch[0].prompt
+	}
+	var b strings.Builder
+	b.WriteString("# FractalBot Inbound Message Batch\n\n")
+	b.WriteString("The following pending messages are from the same conversation and are ordered by timestamp. Treat them as one delivery while preserving each message's routing context.\n")
+	for i, item := range batch {
+		fmt.Fprintf(&b, "\n## Message %d\n- envelope_id: %s\n- message_id: %s\n- user_id: %s\n- timestamp: %s\n\n", i+1, orUnknownValue(item.env.ID), orUnknownValue(item.env.MessageID), orUnknownValue(item.env.UserID), orUnknownValue(item.env.ReceivedAt))
+		b.WriteString(item.prompt)
+		if !strings.HasSuffix(item.prompt, "\n") {
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}
+
+func orUnknownValue(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return "(unknown)"
+	}
+	return value
+}
+
+func archiveKnownDuplicate(inbox string, item *queuedEnvelope, deduper *dedupeIndex) error {
+	if err := moveToDirectory(item.path, filepath.Join(inbox, relayDoneDir), item.name); err != nil {
+		return fmt.Errorf("archive duplicate envelope: %w", err)
+	}
+	if err := deduper.remember(item.env); err != nil {
+		return fmt.Errorf("record duplicate envelope: %w", err)
+	}
+	return nil
+}
+
+func archiveDeliveredBatch(inbox string, batch []*queuedEnvelope, deduper *dedupeIndex) error {
+	files := flattenBatch(batch)
+	commit := batchCommit{Version: 1, Files: make([]committedEnvelope, 0, len(files))}
+	usedNames := map[string]bool{}
+	for _, item := range files {
+		doneName, err := availableDoneName(inbox, item.name, usedNames)
+		if err != nil {
+			return err
+		}
+		usedNames[doneName] = true
+		commit.Files = append(commit.Files, committedEnvelope{QueueName: item.name, DoneName: doneName, Envelope: item.env})
+	}
+	commitName := fmt.Sprintf("%s%s.json", relayBatchCommitPrefix, time.Now().UTC().Format("20060102T150405.000000000Z"))
+	if err := writeRelayJSON(filepath.Join(inbox, relayDoneDir), commitName, commit); err != nil {
+		return fmt.Errorf("write batch archive commit: %w", err)
+	}
+	for _, file := range commit.Files {
+		if err := os.Rename(filepath.Join(inbox, file.QueueName), filepath.Join(inbox, relayDoneDir, file.DoneName)); err != nil {
+			return fmt.Errorf("archive delivered batch: %w", err)
+		}
+	}
+	if err := rememberCommittedBatch(deduper, commit); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(inbox, relayDoneDir, commitName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove batch archive commit: %w", err)
+	}
+	return nil
+}
+
+func flattenBatch(batch []*queuedEnvelope) []*queuedEnvelope {
+	files := make([]*queuedEnvelope, 0, len(batch))
+	for _, item := range batch {
+		files = append(files, item)
+		files = append(files, item.aliases...)
+	}
+	return files
+}
+
+func recoverCommittedBatches(inbox string, deduper *dedupeIndex) (int, error) {
+	done := filepath.Join(inbox, relayDoneDir)
+	entries, err := os.ReadDir(done)
+	if err != nil {
+		return 0, fmt.Errorf("read batch archive commits: %w", err)
+	}
+	n := 0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), relayBatchCommitPrefix) || filepath.Ext(entry.Name()) != ".json" {
+			continue
+		}
+		path := filepath.Join(done, entry.Name())
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return n, fmt.Errorf("read batch archive commit: %w", err)
+		}
+		var commit batchCommit
+		if err := json.Unmarshal(data, &commit); err != nil || commit.Version != 1 || len(commit.Files) == 0 {
+			if err == nil {
+				err = errors.New("invalid batch archive commit")
+			}
+			return n, fmt.Errorf("decode batch archive commit: %w", err)
+		}
+		for _, file := range commit.Files {
+			destination := filepath.Join(done, file.DoneName)
+			if _, err := os.Lstat(destination); err == nil {
+				continue
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return n, err
+			}
+			if err := os.Rename(filepath.Join(inbox, file.QueueName), destination); err != nil {
+				return n, fmt.Errorf("recover delivered batch: %w", err)
+			}
+			n++
+		}
+		if err := rememberCommittedBatch(deduper, commit); err != nil {
+			return n, err
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return n, fmt.Errorf("remove recovered batch archive commit: %w", err)
+		}
+	}
+	return n, nil
+}
+
+func rememberCommittedBatch(deduper *dedupeIndex, commit batchCommit) error {
+	envelopes := make([]Envelope, 0, len(commit.Files))
+	for _, file := range commit.Files {
+		envelopes = append(envelopes, file.Envelope)
+	}
+	if err := deduper.remember(envelopes...); err != nil {
+		return fmt.Errorf("record delivered batch: %w", err)
+	}
+	return nil
+}
+
+func moveToDirectory(source, directory, preferredName string) error {
+	name, err := availableName(directory, preferredName, nil)
+	if err != nil {
+		return err
+	}
+	return os.Rename(source, filepath.Join(directory, name))
+}
+
+func availableDoneName(inbox, preferredName string, used map[string]bool) (string, error) {
+	return availableName(filepath.Join(inbox, relayDoneDir), preferredName, used)
+}
+
+func availableName(directory, preferredName string, used map[string]bool) (string, error) {
+	ext := filepath.Ext(preferredName)
+	base := strings.TrimSuffix(preferredName, ext)
+	for suffix := 0; ; suffix++ {
+		name := preferredName
+		if suffix > 0 {
+			name = fmt.Sprintf("%s.%d%s", base, suffix, ext)
+		}
+		if used != nil && used[name] {
+			continue
+		}
+		_, err := os.Lstat(filepath.Join(directory, name))
+		if errors.Is(err, os.ErrNotExist) {
+			return name, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
 }
 
 // RelayRunning reports whether a live relay consumes an inbox.

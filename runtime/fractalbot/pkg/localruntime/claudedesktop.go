@@ -50,6 +50,7 @@ type RelayOptions struct {
 	SocketPath   string
 	Token        string
 	PollInterval time.Duration
+	Batch        BatchOptions
 	// Once processes what is queued and returns.
 	Once bool
 	Logf func(string, ...any)
@@ -98,7 +99,7 @@ func RunRelay(ctx context.Context, opts RelayOptions) error {
 		return sendToSession(opts.SocketPath, opts.Token, prompt)
 	}
 	for {
-		n, err := drainInbox(inbox, deliver, logf)
+		n, err := drainInboxWithOptions(inbox, opts.Batch, deliver, logf)
 		if err != nil {
 			if opts.Once {
 				return err

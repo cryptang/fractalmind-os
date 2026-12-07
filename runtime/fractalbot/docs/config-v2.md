@@ -137,6 +137,7 @@ An agent has one runtime. To send one workspace's messages to one runtime and it
 
 | Runtime | How it delivers | Tuning (`runtimes.<name>`) |
 | --- | --- | --- |
+| `inbox` | Common behavior for Durable Inbox relays. | `batchWindowMs` (default 250; `0` disables batching), `maxBatchSize` (default 8). |
 | `claudeDesktop` | Writes the agent's inbox `<dataDir>/inbox/<agent>/`. `fractalbot relay`, started inside the agent's Claude Desktop session, moves each envelope into that session. | `deliveryTimeoutSeconds` |
 | `codexApp` | Runs `codex queue --thread <session>` in the workspace. Codex's own queue holds the message until the thread is free. | `codex` (executable, default `codex` on PATH), `deliveryTimeoutSeconds` |
 | `antigravity` | Writes the agent's inbox `<dataDir>/inbox/<agent>/`. `fractalbot relay`, started as an Antigravity sidecar, forwards each envelope to `<session>` with `agentapi send-message`. | `agentapi` (executable, default `agentapi` on PATH), `deliveryTimeoutSeconds` |
@@ -168,6 +169,17 @@ watches its terminal DSH turn in the background (up to
 blocking the gateway; a terminal failure is still reported to the original
 sender. Scheduled `mode: heartbeatRun` deliveries wait synchronously for that
 same terminal outcome.
+
+For example, to limit each delivery to four consecutive messages from one conversation while retaining the default behavior for all other inboxes:
+
+```yaml
+runtimes:
+  inbox:
+    batchWindowMs: 250
+    maxBatchSize: 4
+```
+
+Set `batchWindowMs: 0` to disable batching. Delivery deduplication remains enabled in every mode: relays keep a bounded owner-only index under each inbox and fall back to its retained `done/` envelopes after restart.
 
 Start the relay from a Claude Desktop session's start hook:
 

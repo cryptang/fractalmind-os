@@ -15,6 +15,7 @@ import (
 func inboundEnvelope(agent string, data map[string]interface{}) localruntime.Envelope {
 	env := localruntime.Envelope{
 		ID:            localruntime.NewEnvelopeID(),
+		MessageID:     value(data, "message_id"),
 		ReceivedAt:    time.Now().UTC().Format(time.RFC3339Nano),
 		Channel:       value(data, "channel"),
 		ChatID:        value(data, "chat_id"),

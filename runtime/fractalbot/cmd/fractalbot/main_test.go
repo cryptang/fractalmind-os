@@ -108,6 +108,21 @@ func TestRunRelay(t *testing.T) {
 	}
 }
 
+func TestRelayBatchOptions(t *testing.T) {
+	window := 125
+	cfg := &configv2.Config{Runtimes: configv2.Runtimes{Inbox: configv2.InboxRuntime{BatchWindowMs: &window, MaxBatchSize: 4}}}
+	got := relayBatchOptions(cfg)
+	if got.Disabled || got.BatchWindow != 125*time.Millisecond || got.MaxBatchSize != 4 {
+		t.Fatalf("batch options: %+v", got)
+	}
+	disabled := 0
+	cfg.Runtimes.Inbox.BatchWindowMs = &disabled
+	got = relayBatchOptions(cfg)
+	if !got.Disabled {
+		t.Fatalf("zero batch window must disable batching: %+v", got)
+	}
+}
+
 func TestRunRelayAlreadyRunningIsSuccess(t *testing.T) {
 	configPath := writeMinimalConfig(t)
 	useV2Host(t, "")
@@ -190,7 +205,7 @@ func TestRunRelayGeminiApp(t *testing.T) {
 	const convID = "c_0123456789abcdef"
 	configPath := filepath.Join(dir, "config.yaml")
 	contents := "version: 2\ndataDir: " + filepath.Join(dir, "data") + "\n" +
-		"runtimes:\n  geminiApp: {bundleId: com.google.GeminiMacOS, deliveryTimeoutSeconds: 45}\n" +
+		"runtimes:\n  inbox: {batchWindowMs: 125, maxBatchSize: 4}\n  geminiApp: {bundleId: com.google.GeminiMacOS, deliveryTimeoutSeconds: 45}\n" +
 		"agents:\n  gemini: {workspace: " + ws + ", runtime: geminiApp, session: " + convID + "}\n"
 	if err := os.WriteFile(configPath, []byte(contents), 0o600); err != nil {
 		t.Fatal(err)
@@ -211,6 +226,9 @@ func TestRunRelayGeminiApp(t *testing.T) {
 		}
 		if opts.DeliveryTimeout != 45*time.Second || opts.PollInterval != 250*time.Millisecond || !opts.Once {
 			t.Fatalf("unexpected geminiApp relay timing: %#v", opts)
+		}
+		if opts.Batch.BatchWindow != 125*time.Millisecond || opts.Batch.MaxBatchSize != 4 || opts.Batch.Disabled {
+			t.Fatalf("geminiApp must receive runtimes.inbox batching: %#v", opts.Batch)
 		}
 		return nil
 	}
@@ -243,12 +261,16 @@ func TestStartEmbeddedGeminiAppRelays(t *testing.T) {
 	original := geminiAppRelayFn
 	t.Cleanup(func() { geminiAppRelayFn = original })
 
+	batchWindow := 125
 	cfg := &configv2.Config{
 		DataDir: t.TempDir(),
-		Runtimes: configv2.Runtimes{GeminiApp: configv2.GeminiAppRuntime{
-			BundleID:               "com.google.GeminiMacOS.beta",
-			DeliveryTimeoutSeconds: 45,
-		}},
+		Runtimes: configv2.Runtimes{
+			Inbox: configv2.InboxRuntime{BatchWindowMs: &batchWindow, MaxBatchSize: 4},
+			GeminiApp: configv2.GeminiAppRuntime{
+				BundleID:               "com.google.GeminiMacOS.beta",
+				DeliveryTimeoutSeconds: 45,
+			},
+		},
 		Agents: map[string]configv2.Agent{
 			"one":   {Runtime: configv2.RuntimeGeminiApp, Session: "c_0123456789abcdef"},
 			"two":   {Runtime: configv2.RuntimeGeminiApp, Session: "c_abcdef0123456789"},
@@ -278,7 +300,7 @@ func TestStartEmbeddedGeminiAppRelays(t *testing.T) {
 	for range 2 {
 		select {
 		case opts := <-called:
-			if opts.BundleID != "com.google.GeminiMacOS.beta" || opts.DeliveryTimeout != 45*time.Second || opts.Logf == nil {
+			if opts.BundleID != "com.google.GeminiMacOS.beta" || opts.DeliveryTimeout != 45*time.Second || opts.Logf == nil || opts.Batch.BatchWindow != 125*time.Millisecond || opts.Batch.MaxBatchSize != 4 {
 				t.Fatalf("unexpected embedded relay options: %#v", opts)
 			}
 			seen[opts.Inbox] = true

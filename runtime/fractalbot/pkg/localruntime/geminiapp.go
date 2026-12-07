@@ -82,6 +82,8 @@ type GeminiAppRelayOptions struct {
 	// DeliveryTimeout bounds one delivery attempt; default 30s.
 	DeliveryTimeout time.Duration
 	PollInterval    time.Duration
+	// Batch controls durable inbox batching and deduplication behavior.
+	Batch           BatchOptions
 	// Once processes what is queued and returns.
 	Once bool
 	Logf func(string, ...any)
@@ -161,7 +163,7 @@ func RunGeminiAppRelay(ctx context.Context, opts GeminiAppRelayOptions) error {
 		return deliverToGeminiApp(runCtx, backend, bundleID, session, prompt)
 	}
 	for {
-		n, err := drainInbox(inbox, deliver, logf)
+		n, err := drainInboxWithOptions(inbox, opts.Batch, deliver, logf)
 		if err != nil {
 			if opts.Once {
 				return err

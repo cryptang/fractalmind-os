@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -56,6 +57,184 @@ func TestInboxRoundTripAndCoalescing(t *testing.T) {
 	os.WriteFile(future, []byte(`{"version":9,"envelope":{"id":"x"},"prompt":"p"}`), 0o600)
 	if _, _, err := ReadInboxFile(future); err == nil {
 		t.Fatal("newer envelope version accepted")
+	}
+}
+
+func writeInboxEnvelope(t *testing.T, inbox string, env Envelope, prompt string) string {
+	t.Helper()
+	path, err := WriteInbox(inbox, env, prompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func regularJSONCount(t *testing.T, dir string) int {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, entry := range entries {
+		if !entry.IsDir() && filepath.Ext(entry.Name()) == ".json" && !strings.HasPrefix(entry.Name(), ".") {
+			count++
+		}
+	}
+	return count
+}
+
+func TestInboxDeduplicatesDeliveredEnvelopeAcrossRestart(t *testing.T) {
+	inbox := filepath.Join(t.TempDir(), "inbox")
+	if err := prepareRelayInbox(inbox); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	first := Envelope{ID: "envelope-1", MessageID: "message-1", ReceivedAt: at.Format(time.RFC3339Nano), Channel: "feishu", ChatID: "chat", UserID: "user"}
+	writeInboxEnvelope(t, inbox, first, "first prompt")
+
+	var delivered []string
+	n, err := drainInboxWithOptions(inbox, BatchOptions{Disabled: true}, func(prompt string) error {
+		delivered = append(delivered, prompt)
+		return nil
+	}, nil)
+	if err != nil || n != 1 || len(delivered) != 1 {
+		t.Fatalf("first drain n=%d delivered=%q err=%v", n, delivered, err)
+	}
+	if _, err := os.Stat(filepath.Join(inbox, relayDedupeFile)); err != nil {
+		t.Fatalf("dedupe index was not persisted: %v", err)
+	}
+
+	// This is a new envelope file after a relay restart but carries the same
+	// channel message ID. It must be archived without another session write.
+	duplicate := first
+	duplicate.ID = "envelope-2"
+	duplicate.ReceivedAt = at.Add(time.Second).Format(time.RFC3339Nano)
+	writeInboxEnvelope(t, inbox, duplicate, "duplicate prompt")
+	n, err = drainInboxWithOptions(inbox, BatchOptions{Disabled: true}, func(prompt string) error {
+		delivered = append(delivered, prompt)
+		return nil
+	}, nil)
+	if err != nil || n != 1 {
+		t.Fatalf("duplicate drain n=%d err=%v", n, err)
+	}
+	if len(delivered) != 1 {
+		t.Fatalf("duplicate was delivered again: %q", delivered)
+	}
+	if regularJSONCount(t, filepath.Join(inbox, relayDoneDir)) != 2 {
+		t.Fatal("both the original and skipped duplicate must be retained in done/")
+	}
+}
+
+func TestInboxBatchesSameConversationWithoutMixingSessions(t *testing.T) {
+	inbox := filepath.Join(t.TempDir(), "inbox")
+	if err := prepareRelayInbox(inbox); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	base := func(id, messageID, chatID, userID, prompt string, received time.Time) {
+		writeInboxEnvelope(t, inbox, Envelope{
+			ID: id, MessageID: messageID, ReceivedAt: received.Format(time.RFC3339Nano),
+			Channel: "telegram", ChatID: chatID, UserID: userID, SelectedAgent: "xiaoyi",
+		}, prompt)
+	}
+	base("a1", "message-a1", "chat-a", "user-a", "prompt-a1", at)
+	base("b1", "message-b1", "chat-b", "user-b", "prompt-b1", at.Add(50*time.Millisecond))
+	base("a2", "message-a2", "chat-a", "user-a", "prompt-a2", at.Add(100*time.Millisecond))
+
+	var delivered []string
+	n, err := drainInboxWithOptions(inbox, BatchOptions{BatchWindow: 250 * time.Millisecond, MaxBatchSize: 8}, func(prompt string) error {
+		delivered = append(delivered, prompt)
+		return nil
+	}, nil)
+	if err != nil || n != 3 {
+		t.Fatalf("drain n=%d err=%v", n, err)
+	}
+	if len(delivered) != 2 {
+		t.Fatalf("deliveries=%d, want one batch plus one separate session", len(delivered))
+	}
+	batch := delivered[0]
+	if !strings.Contains(batch, "# FractalBot Inbound Message Batch") || !strings.Contains(batch, "message_id: message-a1") || !strings.Contains(batch, "user_id: user-a") {
+		t.Fatalf("batch does not retain message routing metadata: %q", batch)
+	}
+	first, second := strings.Index(batch, "prompt-a1"), strings.Index(batch, "prompt-a2")
+	if first < 0 || second < 0 || first >= second {
+		t.Fatalf("batch is not in timestamp order: %q", batch)
+	}
+	if strings.Contains(batch, "prompt-b1") || delivered[1] != "prompt-b1" {
+		t.Fatalf("different chat mixed into batch: batch=%q separate=%q", batch, delivered[1])
+	}
+	if regularJSONCount(t, filepath.Join(inbox, relayDoneDir)) != 3 {
+		t.Fatal("all batch members and the separate message must be archived")
+	}
+}
+
+func TestInboxBatchFailureLeavesEveryMemberQueued(t *testing.T) {
+	inbox := filepath.Join(t.TempDir(), "inbox")
+	if err := prepareRelayInbox(inbox); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	for i, prompt := range []string{"first", "second"} {
+		writeInboxEnvelope(t, inbox, Envelope{
+			ID: fmt.Sprintf("failed-%d", i), MessageID: fmt.Sprintf("failed-message-%d", i),
+			ReceivedAt: at.Add(time.Duration(i) * time.Millisecond).Format(time.RFC3339Nano),
+			Channel:    "feishu", ChatID: "chat", SelectedAgent: "xiaoyi",
+		}, prompt)
+	}
+	n, err := drainInboxWithOptions(inbox, BatchOptions{}, func(string) error { return errors.New("session unavailable") }, nil)
+	if err == nil || n != 0 {
+		t.Fatalf("failed batch n=%d err=%v", n, err)
+	}
+	if regularJSONCount(t, inbox) != 2 || regularJSONCount(t, filepath.Join(inbox, relayDoneDir)) != 0 {
+		t.Fatal("a failed batch must not archive any of its pending envelopes")
+	}
+}
+
+func TestInboxBatchingCanBeDisabled(t *testing.T) {
+	inbox := filepath.Join(t.TempDir(), "inbox")
+	if err := prepareRelayInbox(inbox); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	for i, prompt := range []string{"first", "second"} {
+		writeInboxEnvelope(t, inbox, Envelope{
+			ID: fmt.Sprintf("separate-%d", i), MessageID: fmt.Sprintf("separate-message-%d", i),
+			ReceivedAt: at.Add(time.Duration(i) * time.Millisecond).Format(time.RFC3339Nano),
+			Channel:    "feishu", ChatID: "chat", SelectedAgent: "xiaoyi",
+		}, prompt)
+	}
+	var delivered []string
+	n, err := drainInboxWithOptions(inbox, BatchOptions{Disabled: true}, func(prompt string) error {
+		delivered = append(delivered, prompt)
+		return nil
+	}, nil)
+	if err != nil || n != 2 || strings.Join(delivered, ",") != "first,second" {
+		t.Fatalf("disabled batch n=%d delivered=%q err=%v", n, delivered, err)
+	}
+}
+
+func TestInboxRecoversCommittedBatchWithoutRedelivery(t *testing.T) {
+	inbox := filepath.Join(t.TempDir(), "inbox")
+	if err := prepareRelayInbox(inbox); err != nil {
+		t.Fatal(err)
+	}
+	env := Envelope{ID: "committed", MessageID: "committed-message", ReceivedAt: time.Now().UTC().Format(time.RFC3339Nano), Channel: "feishu", ChatID: "chat"}
+	path := writeInboxEnvelope(t, inbox, env, "already accepted")
+	commit := batchCommit{Version: 1, Files: []committedEnvelope{{QueueName: filepath.Base(path), DoneName: "committed.json", Envelope: env}}}
+	if err := writeRelayJSON(filepath.Join(inbox, relayDoneDir), relayBatchCommitPrefix+"test.json", commit); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	n, err := drainInboxWithOptions(inbox, BatchOptions{}, func(string) error {
+		called = true
+		return nil
+	}, nil)
+	if err != nil || n != 1 || called {
+		t.Fatalf("recovery n=%d called=%t err=%v", n, called, err)
+	}
+	if regularJSONCount(t, inbox) != 0 || regularJSONCount(t, filepath.Join(inbox, relayDoneDir)) != 1 {
+		t.Fatal("committed batch was not fully archived")
 	}
 }
 
