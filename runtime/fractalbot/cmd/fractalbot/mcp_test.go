@@ -95,10 +95,20 @@ func TestRunMCPStdioLifecycleAndTools(t *testing.T) {
 		t.Fatalf("unexpected protocolVersion: %#v", initResult)
 	}
 
-	// id=3: tools/list includes both tools.
+	// id=3: tools/list includes both tools with truthful MCP annotations.
 	tools := resps[2]["result"].(map[string]any)["tools"].([]any)
 	if len(tools) != 2 {
 		t.Fatalf("expected 2 tools, got %d", len(tools))
+	}
+	sendTool := tools[0].(map[string]any)
+	sendAnn := sendTool["annotations"].(map[string]any)
+	if sendAnn["destructiveHint"] != false || sendAnn["readOnlyHint"] != false {
+		t.Fatalf("unexpected send annotations: %#v", sendAnn)
+	}
+	healthTool := tools[1].(map[string]any)
+	healthAnn := healthTool["annotations"].(map[string]any)
+	if healthAnn["readOnlyHint"] != true || healthAnn["destructiveHint"] != false {
+		t.Fatalf("unexpected health annotations: %#v", healthAnn)
 	}
 
 	// id=4: successful send preserved newlines and routing metadata.

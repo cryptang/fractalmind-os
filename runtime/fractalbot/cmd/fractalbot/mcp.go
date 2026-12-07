@@ -50,10 +50,19 @@ type mcpError struct {
 	Message string `json:"message"`
 }
 
+type mcpToolAnnotations struct {
+	Title           string `json:"title,omitempty"`
+	ReadOnlyHint    bool   `json:"readOnlyHint"`
+	DestructiveHint bool   `json:"destructiveHint"`
+	IdempotentHint  bool   `json:"idempotentHint"`
+	OpenWorldHint   bool   `json:"openWorldHint"`
+}
+
 type mcpToolDef struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
+	Name        string              `json:"name"`
+	Description string              `json:"description"`
+	InputSchema map[string]any      `json:"inputSchema"`
+	Annotations *mcpToolAnnotations `json:"annotations,omitempty"`
 }
 
 type mcpTextContent struct {
@@ -219,6 +228,13 @@ func mcpTools() []mcpToolDef {
 		{
 			Name:        "fractalbot_send_message",
 			Description: "Send an outbound reply through the local FractalBot gateway (Feishu, Telegram, iMessage, Slack, Discord). Preserve real newlines in text; pass receiver_id for multi-bot Feishu replies.",
+			Annotations: &mcpToolAnnotations{
+				Title:           "Send FractalBot Message",
+				ReadOnlyHint:    false,
+				DestructiveHint: false,
+				IdempotentHint:  false,
+				OpenWorldHint:   true,
+			},
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -258,6 +274,13 @@ func mcpTools() []mcpToolDef {
 		{
 			Name:        "fractalbot_gateway_health",
 			Description: "Query the local FractalBot gateway /health endpoint to inspect uptime and channel status.",
+			Annotations: &mcpToolAnnotations{
+				Title:           "Check FractalBot Gateway Health",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
 			InputSchema: map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
