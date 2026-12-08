@@ -149,6 +149,32 @@ func TestManagerRegistersMultipleFeishuBotsWithReplyIdentityIsolation(t *testing
 	}
 }
 
+func TestManagerApprovalCardUsesNamedFeishuReceiver(t *testing.T) {
+	cfg := v2Config(t, "  feishu:\n    xiaoyi: {appId: cli_xiaoyi, appSecret: secret:xiaoyi}\n    other: {appId: cli_other, appSecret: secret:other}\n",
+		map[string]string{"worker": "feishu.xiaoyi", "other-worker": "feishu.other"})
+	manager := NewManager(cfg, map[string]string{"xiaoyi": "secret", "other": "secret"})
+	if err := manager.registerConfiguredChannels(); err != nil {
+		t.Fatal(err)
+	}
+	xiaoyi := manager.Get("feishu/xiaoyi").(*FeishuBot)
+	other := manager.Get("feishu/other").(*FeishuBot)
+	var xiaoyiSends, otherSends int
+	xiaoyi.sendApprovalCardFn = func(_ context.Context, _, _ string, _ ApprovalCard) (string, error) {
+		xiaoyiSends++
+		return "om_x", nil
+	}
+	other.sendApprovalCardFn = func(_ context.Context, _, _ string, _ ApprovalCard) (string, error) { otherSends++; return "om_o", nil }
+	if _, err := manager.SendApprovalCard(context.Background(), "feishu.xiaoyi", "cli_xiaoyi", "ou_alice", ApprovalCard{ApprovalID: "apr_x", Status: "pending"}); err != nil {
+		t.Fatalf("named approval card: %v", err)
+	}
+	if xiaoyiSends != 1 || otherSends != 0 {
+		t.Fatalf("approval card sent through wrong identity: xiaoyi=%d other=%d", xiaoyiSends, otherSends)
+	}
+	if _, err := manager.SendApprovalCard(context.Background(), "feishu.xiaoyi", "cli_other", "ou_alice", ApprovalCard{ApprovalID: "apr_x", Status: "pending"}); err == nil {
+		t.Fatal("expected named receiver mismatch")
+	}
+}
+
 func TestManagerStartsAndStopsEachConfiguredFeishuBot(t *testing.T) {
 	cfg := v2Config(t, "  feishu:\n    support: {appId: cli_support, appSecret: secret:feishu-support}\n    sales: {appId: cli_sales, appSecret: secret:feishu-sales}\n",
 		map[string]string{"support-main": "feishu.support", "sales-main": "feishu.sales"})

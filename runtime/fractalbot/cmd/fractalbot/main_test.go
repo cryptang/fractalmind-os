@@ -652,6 +652,24 @@ func TestRunMessageSend(t *testing.T) {
 	})
 }
 
+func TestRunApprovalRequestCommand(t *testing.T) {
+	orig := approvalRequestFn
+	t.Cleanup(func() { approvalRequestFn = orig })
+	var got struct {
+		agent, channel, chatID, receiverID, summary string
+		expires                                     int64
+	}
+	approvalRequestFn = func(_ context.Context, _ *configv2.Config, agent, channel, chatID, receiverID, summary string, expires int64) (approvalCLIResult, error) {
+		got.agent, got.channel, got.chatID, got.receiverID, got.summary, got.expires = agent, channel, chatID, receiverID, summary, expires
+		return approvalCLIResult{ApprovalID: "apr_cli", Status: "pending", ExpiresAt: "2026-12-07T12:15:00Z"}, nil
+	}
+	var out bytes.Buffer
+	code := runApprovalCommand(context.Background(), &configv2.Config{}, []string{"request", "--agent", "xiaoyi", "--channel", "feishu.xiaoyi", "--chat-id", "ou_42", "--receiver-id", "cli_xiaoyi", "--summary", "Deploy", "--expires-in", "1m"}, &out, log.New(&out, "", 0))
+	if code != 0 || got.agent != "xiaoyi" || got.channel != "feishu.xiaoyi" || got.chatID != "ou_42" || got.receiverID != "cli_xiaoyi" || got.summary != "Deploy" || got.expires != 60 || !strings.Contains(out.String(), "apr_cli") {
+		t.Fatalf("code=%d args=%+v out=%q", code, got, out.String())
+	}
+}
+
 func TestSendMessageWithReceiverViaGatewayAPIForwardsReceiverIdentity(t *testing.T) {
 	type requestPayload struct {
 		Channel    string `json:"channel"`

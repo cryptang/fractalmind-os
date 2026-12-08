@@ -41,6 +41,7 @@ type Server struct {
 	followups    *followup.Scheduler
 	outboxStore  *outbox.Store
 	outbox       *outbox.Dispatcher
+	approvals    *approvalService
 	redactor     *secrets.Redactor
 	startTime    time.Time
 	now          func() time.Time
@@ -73,6 +74,8 @@ func NewServer(cfg *configv2.Config, opts Options) (*Server, error) {
 	messageBus := bus.New(rt, channelManager, 64, 64)
 	messageBus.Start()
 	channelManager.SetHandler(messageBus)
+	approvalService := newApprovalService(cfg, managerApprovalTransport{manager: channelManager}, rt)
+	channelManager.SetApprovalCallbackHandler(approvalService.HandleCallback)
 	timers, err := followup.Open(cfg.Paths().Timers())
 	if err != nil {
 		messageBus.Close()
@@ -94,6 +97,7 @@ func NewServer(cfg *configv2.Config, opts Options) (*Server, error) {
 		messageBus: messageBus,
 		heartbeat:  scheduler,
 		followups:  followups,
+		approvals:  approvalService,
 		redactor:   opts.Redactor,
 	}
 	store, err := outbox.Open(cfg.Paths().Outbox())
@@ -161,6 +165,8 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/api/v1/message/send", s.handleMessageSend)
+	mux.HandleFunc("/api/v1/approvals", s.handleApprovals)
+	mux.HandleFunc("/api/v1/approvals/", s.handleApprovals)
 	mux.HandleFunc("/api/v1/heartbeat/jobs/", s.handleHeartbeatJob)
 	mux.HandleFunc("/api/v1/followups", s.handleFollowups)
 	if s.startTime.IsZero() {
@@ -418,6 +424,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Server) redact(text string) string {
 	if text == "" {
 		return ""
+	}
+	if s.redactor == nil {
+		return text
 	}
 	return s.redactor.Redact(text)
 }
