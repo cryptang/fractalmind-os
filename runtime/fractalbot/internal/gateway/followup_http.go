@@ -21,6 +21,7 @@ type followupScheduleRequest struct {
 
 type followupCancelRequest struct {
 	ID        string `json:"id,omitempty"`
+	Agent     string `json:"agent,omitempty"`
 	DedupeKey string `json:"dedupe_key,omitempty"`
 }
 
@@ -90,7 +91,7 @@ func (s *Server) cancelFollowup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, followupResponse{Status: "error", Error: "invalid JSON payload"})
 		return
 	}
-	timer, err := s.followups.Cancel(request.ID, request.DedupeKey)
+	timer, err := s.followups.Cancel(request.ID, request.Agent, request.DedupeKey)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, followup.ErrNotFound) {

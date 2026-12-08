@@ -104,6 +104,7 @@ func runFollowupCancel(ctx context.Context, cfg *configv2.Config, args []string,
 	fs := flag.NewFlagSet("followup cancel", flag.ContinueOnError)
 	fs.SetOutput(out)
 	id := fs.String("id", "", "timer id")
+	agent := fs.String("agent", "", "agent owning --dedupe-key")
 	dedupe := fs.String("dedupe-key", "", "dedupe key of the pending timer")
 	if err := fs.Parse(args); err != nil {
 		return 1
@@ -116,7 +117,11 @@ func runFollowupCancel(ctx context.Context, cfg *configv2.Config, args []string,
 		logger.Printf("pass only one of --id or --dedupe-key")
 		return 1
 	}
-	timer, err := followupCancelFn(ctx, cfg, strings.TrimSpace(*id), strings.TrimSpace(*dedupe))
+	if strings.TrimSpace(*dedupe) != "" && strings.TrimSpace(*agent) == "" {
+		logger.Printf("--agent is required with --dedupe-key")
+		return 1
+	}
+	timer, err := followupCancelFn(ctx, cfg, strings.TrimSpace(*id), strings.TrimSpace(*agent), strings.TrimSpace(*dedupe))
 	if err != nil {
 		logger.Printf("failed to cancel follow-up: %v", err)
 		return 1
@@ -178,8 +183,8 @@ func listFollowupsViaGatewayAPI(ctx context.Context, cfg *configv2.Config, agent
 	return response.Timers, nil
 }
 
-func cancelFollowupViaGatewayAPI(ctx context.Context, cfg *configv2.Config, id, dedupe string) (followup.Timer, error) {
-	payload, err := json.Marshal(map[string]string{"id": id, "dedupe_key": dedupe})
+func cancelFollowupViaGatewayAPI(ctx context.Context, cfg *configv2.Config, id, agent, dedupe string) (followup.Timer, error) {
+	payload, err := json.Marshal(map[string]string{"id": id, "agent": agent, "dedupe_key": dedupe})
 	if err != nil {
 		return followup.Timer{}, err
 	}

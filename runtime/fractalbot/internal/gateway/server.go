@@ -154,18 +154,25 @@ func (s *Server) Start(ctx context.Context) error {
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	listener, err := net.Listen("tcp", s.httpServer.Addr)
+	if err != nil {
+		return fmt.Errorf("bind HTTP listener: %w", err)
+	}
 	if err := s.channels.Start(ctx); err != nil {
+		_ = listener.Close()
 		return fmt.Errorf("failed to start channels: %w", err)
 	}
 	if err := s.heartbeat.Start(ctx); err != nil {
+		_ = listener.Close()
 		return fmt.Errorf("failed to start schedules: %w", err)
 	}
 	if err := s.followups.Start(ctx); err != nil {
+		_ = listener.Close()
 		return fmt.Errorf("failed to start follow-ups: %w", err)
 	}
 	go func() {
 		log.Printf("🌐 HTTP server listening on %s", s.httpServer.Addr)
-		if err := s.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := s.httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
 			log.Printf("HTTP server error: %v", err)
 		}
 	}()
@@ -180,6 +187,9 @@ func (s *Server) Stop() error {
 	if s.followups != nil {
 		if err := s.followups.Stop(ctx); err != nil {
 			return fmt.Errorf("failed to stop follow-ups: %w", err)
+		}
+		if err := s.followups.Close(); err != nil {
+			return fmt.Errorf("failed to close follow-up store: %w", err)
 		}
 	}
 	if err := s.heartbeat.Stop(ctx); err != nil {

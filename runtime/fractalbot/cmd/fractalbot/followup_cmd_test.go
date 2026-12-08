@@ -73,9 +73,9 @@ func TestMCPFollowupToolValidation(t *testing.T) {
 	followupListFn = func(context.Context, *configv2.Config, string) ([]followup.Timer, error) {
 		return []followup.Timer{{ID: "tid", Agent: "xiaoyi", Status: followup.StatusPending}}, nil
 	}
-	followupCancelFn = func(_ context.Context, _ *configv2.Config, id, dedupe string) (followup.Timer, error) {
-		if id != "" || dedupe != "job" {
-			t.Fatalf("cancel %q %q", id, dedupe)
+	followupCancelFn = func(_ context.Context, _ *configv2.Config, id, agent, dedupe string) (followup.Timer, error) {
+		if id != "" || agent != "xiaoyi" || dedupe != "job" {
+			t.Fatalf("cancel %q %q %q", id, agent, dedupe)
 		}
 		return followup.Timer{ID: "tid", Status: followup.StatusCancelled, DedupeKey: dedupe}, nil
 	}
@@ -86,7 +86,7 @@ func TestMCPFollowupToolValidation(t *testing.T) {
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fractalbot_schedule_followup","arguments":{"delay":"2h","agent":"xiaoyi","prompt":"recheck","dedupe_key":"job"}}}`,
 		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fractalbot_list_followups","arguments":{"agent":"xiaoyi"}}}`,
 		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fractalbot_cancel_followup","arguments":{}}}`,
-		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fractalbot_cancel_followup","arguments":{"dedupe_key":"job"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fractalbot_cancel_followup","arguments":{"agent":"xiaoyi","dedupe_key":"job"}}}`,
 	}, "\n") + "\n"
 	var stdout, stderr bytes.Buffer
 	mcpStdin = strings.NewReader(input)

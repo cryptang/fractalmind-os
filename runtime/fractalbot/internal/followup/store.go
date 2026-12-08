@@ -10,11 +10,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -28,8 +30,9 @@ const (
 	// StatusCancelled will not be delivered.
 	StatusCancelled = "cancelled"
 
-	maxPromptBytes = 64 << 10
-	maxDelay       = 366 * 24 * time.Hour
+	maxPromptBytes    = 64 << 10
+	maxDelay          = 366 * 24 * time.Hour
+	maxTerminalTimers = 500
 )
 
 // ErrNotFound means no timer matches the id or dedupe key.
@@ -51,13 +54,14 @@ type Timer struct {
 
 // Store is the atomic directory of timer files at <dataDir>/timers.
 type Store struct {
-	dir    string
-	mu     sync.Mutex
-	timers map[string]Timer
+	dir      string
+	mu       sync.Mutex
+	timers   map[string]Timer
+	lockFile *os.File
 }
 
-// Open creates dir and loads every timer file. A file that is not valid JSON
-// or disagrees with its name fails the open, so a restart cannot drop one.
+// Open creates dir, acquires its process-wide lock, and loads every timer.
+// A single corrupt file is quarantined rather than preventing a restart.
 func Open(dir string) (*Store, error) {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
@@ -69,9 +73,22 @@ func Open(dir string) (*Store, error) {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("secure timer directory: %w", err)
 	}
-	s := &Store{dir: dir, timers: map[string]Timer{}}
+	lockFile, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open timer lock: %w", err)
+	}
+	if err := lockFile.Chmod(0o600); err != nil {
+		_ = lockFile.Close()
+		return nil, fmt.Errorf("secure timer lock: %w", err)
+	}
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lockFile.Close()
+		return nil, fmt.Errorf("timer directory is already in use: %w", err)
+	}
+	s := &Store{dir: dir, timers: map[string]Timer{}, lockFile: lockFile}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
+		_ = s.Close()
 		return nil, fmt.Errorf("read timer directory: %w", err)
 	}
 	for _, entry := range entries {
@@ -81,18 +98,58 @@ func Open(dir string) (*Store, error) {
 		}
 		timer, err := readTimerFile(filepath.Join(dir, name))
 		if err != nil {
-			return nil, fmt.Errorf("load timer %s: %w", name, err)
+			if quarantineErr := s.quarantine(name, err); quarantineErr != nil {
+				_ = s.Close()
+				return nil, fmt.Errorf("quarantine corrupt timer %s: %w", name, quarantineErr)
+			}
+			continue
 		}
 		id := strings.TrimSuffix(name, ".json")
 		if timer.ID != id {
-			return nil, fmt.Errorf("load timer %s: id %q does not match file name", name, timer.ID)
+			if quarantineErr := s.quarantine(name, fmt.Errorf("id %q does not match file name", timer.ID)); quarantineErr != nil {
+				_ = s.Close()
+				return nil, fmt.Errorf("quarantine corrupt timer %s: %w", name, quarantineErr)
+			}
+			continue
 		}
 		if err := validateTimer(timer); err != nil {
-			return nil, fmt.Errorf("load timer %s: %w", name, err)
+			if quarantineErr := s.quarantine(name, err); quarantineErr != nil {
+				_ = s.Close()
+				return nil, fmt.Errorf("quarantine corrupt timer %s: %w", name, quarantineErr)
+			}
+			continue
 		}
 		s.timers[timer.ID] = timer
 	}
+	if err := s.pruneTerminalLocked(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
 	return s, nil
+}
+
+// Close releases the process-wide timer directory lock. It is safe to call
+// repeatedly and must be called when the gateway stops.
+func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lockFile == nil {
+		return nil
+	}
+	file := s.lockFile
+	s.lockFile = nil
+	unlockErr := syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+	closeErr := file.Close()
+	if unlockErr != nil {
+		return fmt.Errorf("release timer lock: %w", unlockErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close timer lock: %w", closeErr)
+	}
+	return nil
 }
 
 // Schedule persists a pending timer. A non-empty dedupe key that already
@@ -113,7 +170,7 @@ func (s *Store) Schedule(agent, prompt, dedupe string, due, now time.Time) (Time
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if dedupe != "" {
-		if existing, ok := s.findDedupeLocked(dedupe); ok {
+		if existing, ok := s.findDedupeLocked(agent, dedupe); ok {
 			return existing, true, nil
 		}
 	}
@@ -174,14 +231,19 @@ func (s *Store) Get(id string) (Timer, error) {
 }
 
 // Cancel marks a pending timer cancelled. Pass id or dedupe, not both empty.
-func (s *Store) Cancel(id, dedupe string) (Timer, error) {
+// A dedupe key is scoped to an agent, so agent is required for that form.
+func (s *Store) Cancel(id, agent, dedupe string) (Timer, error) {
 	id = strings.TrimSpace(id)
+	agent = strings.TrimSpace(agent)
 	dedupe = strings.TrimSpace(dedupe)
 	if id == "" && dedupe == "" {
 		return Timer{}, errors.New("id or dedupe_key is required")
 	}
 	if id != "" && dedupe != "" {
 		return Timer{}, errors.New("pass only one of id or dedupe_key")
+	}
+	if dedupe != "" && agent == "" {
+		return Timer{}, errors.New("agent is required with dedupe_key")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -192,7 +254,7 @@ func (s *Store) Cancel(id, dedupe string) (Timer, error) {
 		}
 		return s.cancelLocked(timer)
 	}
-	timer, ok := s.findDedupeLocked(dedupe)
+	timer, ok := s.findDedupeLocked(agent, dedupe)
 	if !ok {
 		return Timer{}, ErrNotFound
 	}
@@ -256,6 +318,11 @@ func (s *Store) SetStatusIf(id, from, to string) (bool, error) {
 		return false, err
 	}
 	s.timers[id] = timer
+	if to == StatusDone || to == StatusCancelled {
+		if err := s.pruneTerminalLocked(); err != nil {
+			return false, err
+		}
+	}
 	return true, nil
 }
 
@@ -268,14 +335,17 @@ func (s *Store) cancelLocked(timer Timer) (Timer, error) {
 		return Timer{}, err
 	}
 	s.timers[timer.ID] = timer
+	if err := s.pruneTerminalLocked(); err != nil {
+		return Timer{}, err
+	}
 	return timer, nil
 }
 
-func (s *Store) findDedupeLocked(dedupe string) (Timer, bool) {
+func (s *Store) findDedupeLocked(agent, dedupe string) (Timer, bool) {
 	var found Timer
 	ok := false
 	for _, timer := range s.timers {
-		if timer.DedupeKey != dedupe {
+		if timer.Agent != agent || timer.DedupeKey != dedupe {
 			continue
 		}
 		if timer.Status != StatusPending && timer.Status != StatusDelivering {
@@ -319,6 +389,71 @@ func (s *Store) writeLocked(timer Timer) error {
 	}
 	if err := os.Rename(tmpPath, final); err != nil {
 		return fmt.Errorf("commit timer: %w", err)
+	}
+	if err := syncDirectory(s.dir); err != nil {
+		return fmt.Errorf("sync timer directory: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) quarantine(name string, reason error) error {
+	corruptDir := filepath.Join(s.dir, "corrupt")
+	if err := os.MkdirAll(corruptDir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(corruptDir, 0o700); err != nil {
+		return err
+	}
+	destination := filepath.Join(corruptDir, name)
+	if _, err := os.Lstat(destination); err == nil {
+		destination = filepath.Join(corruptDir, fmt.Sprintf("%d-%s", time.Now().UTC().UnixNano(), name))
+	}
+	if err := os.Rename(filepath.Join(s.dir, name), destination); err != nil {
+		return err
+	}
+	if err := syncDirectory(s.dir); err != nil {
+		return err
+	}
+	if err := syncDirectory(corruptDir); err != nil {
+		return err
+	}
+	log.Printf("follow-up timer %s quarantined: %v", name, reason)
+	return nil
+}
+
+func (s *Store) pruneTerminalLocked() error {
+	terminal := make([]Timer, 0)
+	for _, timer := range s.timers {
+		if timer.Status == StatusDone || timer.Status == StatusCancelled {
+			terminal = append(terminal, timer)
+		}
+	}
+	if len(terminal) <= maxTerminalTimers {
+		return nil
+	}
+	sort.Slice(terminal, func(i, j int) bool {
+		if !terminal[i].CreatedAt.Equal(terminal[j].CreatedAt) {
+			return terminal[i].CreatedAt.After(terminal[j].CreatedAt)
+		}
+		return terminal[i].ID > terminal[j].ID
+	})
+	for _, timer := range terminal[maxTerminalTimers:] {
+		if err := os.Remove(filepath.Join(s.dir, timer.ID+".json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove terminal timer %s: %w", timer.ID, err)
+		}
+		delete(s.timers, timer.ID)
+	}
+	return syncDirectory(s.dir)
+}
+
+func syncDirectory(dir string) error {
+	file, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if err := file.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOTSUP) {
+		return err
 	}
 	return nil
 }

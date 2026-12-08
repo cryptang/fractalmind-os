@@ -8,9 +8,10 @@ import (
 )
 
 // DeliverFunc hands a due timer to the process that owns agent runtimes.
-// It must be safe to call again for the same timer id: inbox delivery coalesces
-// on that id, so a crash between the runtime write and StatusDone still leaves
-// one queued envelope.
+// It must be safe to call again for the same timer id. Follow-up delivery is
+// at-least-once: a crash after a runtime accepts a timer but before StatusDone
+// is persisted replays it on restart. Inbox runtimes coalesce the still-pending
+// envelope on its timer ID, but direct runtimes can observe the retry.
 type DeliverFunc func(ctx context.Context, timer Timer) error
 
 // Scheduler polls a Store and delivers each due timer once.
@@ -145,6 +146,15 @@ func (s *Scheduler) List(agent string) []Timer {
 }
 
 // Cancel prevents delivery of a pending timer.
-func (s *Scheduler) Cancel(id, dedupe string) (Timer, error) {
-	return s.store.Cancel(id, dedupe)
+func (s *Scheduler) Cancel(id, agent, dedupe string) (Timer, error) {
+	return s.store.Cancel(id, agent, dedupe)
+}
+
+// Close releases the Store's process-wide directory lock after the scheduler
+// has stopped.
+func (s *Scheduler) Close() error {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	return s.store.Close()
 }

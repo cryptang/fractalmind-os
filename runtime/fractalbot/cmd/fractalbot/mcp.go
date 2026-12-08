@@ -280,7 +280,7 @@ func mcpTools(nonDestructive bool) []mcpToolDef {
 		},
 		{
 			Name:        "fractalbot_schedule_followup",
-			Description: "Schedule a one-shot follow-up for an agent. Pass delay (Go duration such as 2h) or at (RFC3339), agent, and prompt. An optional dedupe_key returns the existing pending timer instead of creating another.",
+			Description: "Schedule a one-shot follow-up for an agent. Pass delay (Go duration such as 2h) or at (RFC3339), agent, and prompt. An optional dedupe_key is scoped to that agent and returns its existing pending timer. Delivery is at-least-once: a crash after a runtime accepts work but before completion is persisted can replay it; pending inbox envelopes coalesce by timer ID.",
 			Annotations: &mcpToolAnnotations{
 				Title:           "Schedule FractalBot Follow-up",
 				ReadOnlyHint:    false,
@@ -295,7 +295,7 @@ func mcpTools(nonDestructive bool) []mcpToolDef {
 					"at":         map[string]any{"type": "string", "description": "Deliver at this RFC3339 timestamp. Pass delay or at, not both."},
 					"agent":      map[string]any{"type": "string", "description": "Configured agent that receives the follow-up."},
 					"prompt":     map[string]any{"type": "string", "description": "Text delivered to the agent when the timer fires."},
-					"dedupe_key": map[string]any{"type": "string", "description": "Optional key. A pending timer with this key is returned instead of creating a duplicate."},
+					"dedupe_key": map[string]any{"type": "string", "description": "Optional key scoped to agent. A pending timer with this key is returned instead of creating a duplicate."},
 				},
 				"required": []string{"agent", "prompt"},
 			},
@@ -319,7 +319,7 @@ func mcpTools(nonDestructive bool) []mcpToolDef {
 		},
 		{
 			Name:        "fractalbot_cancel_followup",
-			Description: "Cancel a pending one-shot follow-up by id or dedupe_key so it is not delivered.",
+			Description: "Cancel a pending one-shot follow-up by id or by an agent-scoped dedupe_key so it is not delivered.",
 			Annotations: &mcpToolAnnotations{
 				Title:           "Cancel FractalBot Follow-up",
 				ReadOnlyHint:    false,
@@ -331,6 +331,7 @@ func mcpTools(nonDestructive bool) []mcpToolDef {
 				"type": "object",
 				"properties": map[string]any{
 					"id":         map[string]any{"type": "string", "description": "Timer id returned by schedule or list."},
+					"agent":      map[string]any{"type": "string", "description": "Required when cancelling by dedupe_key."},
 					"dedupe_key": map[string]any{"type": "string", "description": "Dedupe key of the pending timer. Pass id or dedupe_key, not both."},
 				},
 			},
@@ -463,6 +464,7 @@ func executeMCPTool(ctx context.Context, cfg *configv2.Config, name string, rawA
 	case "fractalbot_cancel_followup":
 		var cancelArgs struct {
 			ID        string `json:"id"`
+			Agent     string `json:"agent"`
 			DedupeKey string `json:"dedupe_key"`
 		}
 		if err := json.Unmarshal(rawArgs, &cancelArgs); err != nil {
@@ -476,7 +478,11 @@ func executeMCPTool(ctx context.Context, cfg *configv2.Config, name string, rawA
 		if id != "" && dedupe != "" {
 			return mcpToolError("pass only one of id or dedupe_key")
 		}
-		timer, err := followupCancelFn(ctx, cfg, id, dedupe)
+		agent := strings.TrimSpace(cancelArgs.Agent)
+		if dedupe != "" && agent == "" {
+			return mcpToolError("agent is required with dedupe_key")
+		}
+		timer, err := followupCancelFn(ctx, cfg, id, agent, dedupe)
 		if err != nil {
 			return mcpToolError(err.Error())
 		}

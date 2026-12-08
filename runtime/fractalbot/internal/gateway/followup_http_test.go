@@ -60,7 +60,7 @@ func TestFollowupAPIDeliversOnceThroughRuntime(t *testing.T) {
 		t.Fatalf("deliveries=%d prompt=%q source=%q coalesce=%q", n, prompt, source, coalesce)
 	}
 
-	cancelBody := `{"dedupe_key":"job-1"}`
+	cancelBody := `{"agent":"cloudbank","dedupe_key":"job-1"}`
 	cancelReq, err := http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/followups", strings.NewReader(cancelBody))
 	if err != nil {
 		t.Fatal(err)

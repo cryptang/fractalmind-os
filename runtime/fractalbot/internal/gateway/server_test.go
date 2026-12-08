@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -101,6 +103,41 @@ func newTestServerWith(t *testing.T) (*Server, *recordingAdapter, error) {
 func newTestServer(t *testing.T) (*Server, error) {
 	server, _, err := newTestServerWith(t)
 	return server, err
+}
+
+func TestStartBindsListenerBeforeStartingFollowupDispatcher(t *testing.T) {
+	server, adapter, err := newTestServerWith(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	host, portText, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.config.Gateway.Bind = host
+	server.config.Gateway.Port = port
+	if _, _, err := server.followups.Schedule("cloudbank", "must not run", "", time.Now().Add(-time.Second), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(context.Background()); err == nil {
+		t.Fatal("expected occupied listener to reject gateway start")
+	}
+	adapter.mu.Lock()
+	got := len(adapter.got)
+	adapter.mu.Unlock()
+	if got != 0 {
+		t.Fatalf("follow-up dispatcher started before listener bind: %d deliveries", got)
+	}
 }
 
 type fakeSendChannel struct {

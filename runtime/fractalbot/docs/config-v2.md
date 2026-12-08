@@ -317,6 +317,19 @@ The gateway resolves secrets at startup and keeps them only in memory.
 └── secrets/                        the file store
 ```
 
+## Follow-up timers
+
+`fractalbot followup schedule` and the corresponding MCP tools persist
+one-shot timers in `<dataDir>/timers/`. A `dedupe_key` is scoped to its agent:
+the same key can be used independently by different agents. Cancelling by key
+therefore requires the agent name.
+
+Follow-up delivery is **at-least-once**, not exactly-once. If the gateway
+crashes after a runtime accepts a timer but before the timer is recorded as
+done, it replays the delivery after restart. Inbox runtimes coalesce a pending
+envelope by timer ID; direct runtimes can observe the retry and should treat a
+timer ID as idempotent.
+
 ## Checking
 
 ```sh
