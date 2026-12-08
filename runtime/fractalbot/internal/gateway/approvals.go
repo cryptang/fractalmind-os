@@ -117,27 +117,33 @@ func (s *approvalService) HandleCallback(ctx context.Context, callback channels.
 	if err != nil {
 		return err
 	}
-	if channel := strings.ToLower(strings.TrimSpace(callback.Channel)); channel != "" && approvalChannelType(before.Channel) != channel {
-		return errors.New("approval channel mismatch")
-	}
-	if before.Channel == "feishu" || strings.HasPrefix(before.Channel, "feishu.") || strings.HasPrefix(before.Channel, "feishu/") {
-		if before.ReceiverID != "" && callback.ReceiverID != "" && before.ReceiverID != strings.TrimSpace(callback.ReceiverID) {
-			return errors.New("approval receiver_id mismatch")
+	// Platform callbacks must bind their decision to the card that was sent.
+	// The loopback HTTP/CLI decision API intentionally has no platform fields:
+	// it is an authenticated local control path, not a platform callback.
+	if strings.TrimSpace(callback.Channel) != "" {
+		channel := strings.ToLower(strings.TrimSpace(callback.Channel))
+		if approvalChannelType(before.Channel) != channel {
+			return errors.New("approval channel mismatch")
 		}
-		// A card sent to a Feishu open_id is reported back with the direct-chat
-		// open_chat_id, not the recipient's open_id. Its immutable message ID is
-		// therefore the binding. Group cards require both identifiers.
-		if strings.HasPrefix(before.ChatID, "ou_") {
-			if before.MessageID == "" || before.MessageID != strings.TrimSpace(callback.MessageID) {
+		if before.Channel == "feishu" || strings.HasPrefix(before.Channel, "feishu.") || strings.HasPrefix(before.Channel, "feishu/") {
+			if before.ReceiverID != "" && callback.ReceiverID != "" && before.ReceiverID != strings.TrimSpace(callback.ReceiverID) {
+				return errors.New("approval receiver_id mismatch")
+			}
+			// A card sent to a Feishu open_id is reported back with the direct-chat
+			// open_chat_id, not the recipient's open_id. Its immutable message ID is
+			// therefore the binding. Group cards require both identifiers.
+			if strings.HasPrefix(before.ChatID, "ou_") {
+				if before.MessageID == "" || before.MessageID != strings.TrimSpace(callback.MessageID) {
+					return errors.New("approval message_id mismatch")
+				}
+			} else if strings.TrimSpace(callback.ChatID) != "" && before.ChatID != strings.TrimSpace(callback.ChatID) {
+				return errors.New("approval chat_id mismatch")
+			} else if before.MessageID == "" || before.MessageID != strings.TrimSpace(callback.MessageID) {
 				return errors.New("approval message_id mismatch")
 			}
 		} else if strings.TrimSpace(callback.ChatID) != "" && before.ChatID != strings.TrimSpace(callback.ChatID) {
 			return errors.New("approval chat_id mismatch")
-		} else if before.MessageID == "" || before.MessageID != strings.TrimSpace(callback.MessageID) {
-			return errors.New("approval message_id mismatch")
 		}
-	} else if strings.TrimSpace(callback.ChatID) != "" && before.ChatID != strings.TrimSpace(callback.ChatID) {
-		return errors.New("approval chat_id mismatch")
 	}
 	a, changed, err := s.store.DecideAt(callback.ApprovalID, callback.Decision, callback.Actor, s.now().UTC())
 	if err != nil {

@@ -150,6 +150,41 @@ func TestApprovalHTTPCreateAndDecision(t *testing.T) {
 	}
 }
 
+func TestApprovalHTTPLocalFeishuDecisionsSkipPlatformBinding(t *testing.T) {
+	cfg := approvalTestConfig(t)
+	svc := newApprovalService(cfg, &fakeApprovalTransport{}, nil)
+	server := &Server{approvals: svc}
+	for _, tc := range []struct {
+		name, channel, chatID string
+	}{
+		{name: "private", channel: "feishu.xiaoyi", chatID: "ou_alice"},
+		{name: "group", channel: "feishu", chatID: "oc_release"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := svc.Request(context.Background(), approvalRequest{Agent: "xiaoyi", Channel: tc.channel, ChatID: tc.chatID, Summary: "Deploy", ExpiresInSecond: 60})
+			if err != nil {
+				t.Fatal(err)
+			}
+			decision := httptest.NewRequest(http.MethodPost, "/api/v1/approvals/"+a.ApprovalID+"/decision", bytes.NewBufferString(`{"decision":"approved","actor":"local-cli"}`))
+			decision.RemoteAddr = "127.0.0.1:12345"
+			rec := httptest.NewRecorder()
+			server.handleApprovals(rec, decision)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("decision status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			stored, err := svc.store.Get(a.ApprovalID)
+			if err != nil || stored.Status != approvals.StatusApproved || !stored.EventWritten {
+				t.Fatalf("stored approval=%+v err=%v", stored, err)
+			}
+			path := filepath.Join(cfg.Paths().Inbox("xiaoyi"), approvalEventName(a.ApprovalID))
+			env, _, err := localruntime.ReadInboxFile(path)
+			if err != nil || env.Source != "approval" || env.SelectedAgent != "xiaoyi" {
+				t.Fatalf("result event=%+v err=%v", env, err)
+			}
+		})
+	}
+}
+
 func TestApprovalResultUsesConfiguredRuntimeInsteadOfDirectInboxWrite(t *testing.T) {
 	cfg := approvalTestConfig(t)
 	cfg.Agents["xiaoyi"] = configv2.Agent{Runtime: "testRuntime"}
