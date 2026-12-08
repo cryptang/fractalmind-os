@@ -173,7 +173,7 @@ func TestValidationProblems(t *testing.T) {
 		{"both prompts", "promptFile: tasks/radar.md", "promptFile: tasks/radar.md\n      prompt: x", "set exactly one of prompt and promptFile"},
 		{"prompt escapes", "promptFile: tasks/radar.md", "promptFile: ../secret.md", "must be a path inside the agent's workspace"},
 		{"prompt missing", "promptFile: tasks/radar.md", "promptFile: tasks/none.md", "does not exist"},
-		{"heartbeatRun runtime", "      resetOnInbound: true\n", "      resetOnInbound: true\n      mode: heartbeatRun\n", "heartbeatRun needs an agentManager agent"},
+		{"heartbeatRun runtime", "      resetOnInbound: true\n", "      resetOnInbound: true\n      mode: heartbeatRun\n", "heartbeatRun needs an agentManager or deepseekHarness agent"},
 		{"bad cron", `cron: "5 */2 * * *"`, `cron: "61 * * * *"`, "schedules.jobs.burry-btc-risk-radar.cron"},
 		{"unknown job agent", "agent: burry\n", "agent: bury\n", `"bury" is not a configured agent`},
 	}
@@ -209,6 +209,58 @@ func TestPlatformAvailability(t *testing.T) {
 	}
 	if _, err := f.platform.ExpandPath("relative/bot"); err == nil {
 		t.Fatal("windows relative path accepted")
+	}
+}
+
+func TestDeepSeekHarnessRuntime(t *testing.T) {
+	f := newFixture(t, "darwin")
+	withHarness := strings.Replace(localConfig, "agents:\n", `runtimes:
+  deepseekHarness:
+    cdpEndpoint: http://127.0.0.1:9224
+agents:
+  harness:
+    workspace: ~/xiaoyi-clawd
+    runtime: deepseekHarness
+    session: session-12345678-1234-1234-1234-123456789abc
+`, 1)
+	cfg, err := Parse([]byte(withHarness), f.platform)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Agents["harness"].Runtime; got != RuntimeDeepSeekHarness {
+		t.Fatalf("runtime: %q", got)
+	}
+	withBridge := strings.Replace(withHarness, "cdpEndpoint: http://127.0.0.1:9224", "bridgeSocket: ~/.dsh/run/fractalbot.sock", 1)
+	cfg, err = Parse([]byte(withBridge), f.platform)
+	if err != nil {
+		t.Fatalf("bridge-only runtime: %v", err)
+	}
+	if got := cfg.Runtimes.DeepSeekHarness.BridgeSocket; got != filepath.Join(f.home, ".dsh", "run", "fractalbot.sock") {
+		t.Fatalf("bridge socket: %q", got)
+	}
+	withCompletion := strings.Replace(withBridge, "bridgeSocket: ~/.dsh/run/fractalbot.sock", "bridgeSocket: ~/.dsh/run/fractalbot.sock\n    completionTimeoutSeconds: 2700", 1)
+	cfg, err = Parse([]byte(withCompletion), f.platform)
+	if err != nil || cfg.Runtimes.DeepSeekHarness.CompletionTimeoutSeconds != 2700 {
+		t.Fatalf("completion timeout: %d %v", cfg.Runtimes.DeepSeekHarness.CompletionTimeoutSeconds, err)
+	}
+	withHeartbeat := strings.Replace(withBridge, "agent: burry\n      cron: \"5 */2 * * *\"\n      promptFile: tasks/radar.md", `agent: harness
+      cron: "5 */2 * * *"
+      mode: heartbeatRun`, 1)
+	if _, err := Parse([]byte(withHeartbeat), f.platform); err != nil {
+		t.Fatalf("deepseek heartbeatRun: %v", err)
+	}
+	missingTransport := strings.Replace(withHarness, "    cdpEndpoint: http://127.0.0.1:9224\n", "", 1)
+	if _, err := Parse([]byte(missingTransport), f.platform); err == nil || !strings.Contains(err.Error(), "bridgeSocket or cdpEndpoint") {
+		t.Fatalf("missing DSH transport: %v", err)
+	}
+
+	invalidEndpoint := strings.Replace(withHarness, "http://127.0.0.1:9224", "http://192.168.1.2:9224", 1)
+	if _, err := Parse([]byte(invalidEndpoint), f.platform); err == nil || !strings.Contains(err.Error(), "must use localhost") {
+		t.Fatalf("non-loopback endpoint: %v", err)
+	}
+	invalidSession := strings.Replace(withHarness, "session: session-12345678-1234-1234-1234-123456789abc", "session: main", 1)
+	if _, err := Parse([]byte(invalidSession), f.platform); err == nil || !strings.Contains(err.Error(), "need the DeepSeek Harness session ID") {
+		t.Fatalf("invalid session: %v", err)
 	}
 }
 
@@ -374,6 +426,87 @@ agents:
 	}
 	badSession := strings.Replace(minimal, threadID, "not-a-uuid", 1)
 	if _, err := Parse([]byte(badSession), f.platform); err == nil || !strings.Contains(err.Error(), "Antigravity conversation ID") {
+		t.Fatalf("bad session: %v", err)
+	}
+	negTimeout := strings.Replace(raw, "deliveryTimeoutSeconds: 45", "deliveryTimeoutSeconds: -1", 1)
+	if _, err := Parse([]byte(negTimeout), f.platform); err == nil || !strings.Contains(err.Error(), "must not be negative") {
+		t.Fatalf("negative timeout: %v", err)
+	}
+}
+
+func TestGeminiAppRuntimeConfig(t *testing.T) {
+	const convID = "c_0123456789abcdef"
+	raw := `version: 2
+dataDir: ~/.fractalbot
+runtimes:
+  geminiApp:
+    bundleId: com.google.GeminiMacOS.beta
+    deliveryTimeoutSeconds: 45
+agents:
+  gemini:
+    workspace: ~/burry-claw
+    runtime: geminiApp
+    session: ` + convID + `
+`
+	f := newFixture(t, "darwin")
+	cfg, err := Parse([]byte(raw), f.platform)
+	if err != nil {
+		t.Fatalf("darwin Parse: %v", err)
+	}
+	if cfg.Runtimes.GeminiApp.BundleID != "com.google.GeminiMacOS.beta" || cfg.Runtimes.GeminiApp.DeliveryTimeoutSeconds != 45 || cfg.Runtimes.GeminiApp.EmbeddedRelay {
+		t.Fatalf("runtimes.geminiApp: %+v", cfg.Runtimes.GeminiApp)
+	}
+	if cfg.Agents["gemini"].Session != convID {
+		t.Fatalf("session: %+v", cfg.Agents["gemini"])
+	}
+	rep := Check(cfg, CheckOptions{
+		Secrets:  secrets.Environment{GOOS: "darwin", LookupEnv: func(string) (string, bool) { return "", false }, Exists: func(string) bool { return false }},
+		LookPath: func(string) (string, error) { return "", errors.New("not found") },
+	})
+	if !rep.OK() {
+		t.Fatalf("geminiApp config check should not require extra executables: %v", rep.Problems)
+	}
+	var out bytes.Buffer
+	rep.Write(&out)
+	if !strings.Contains(out.String(), "Gemini App conversation "+convID) || !strings.Contains(out.String(), "embeddedRelay false") {
+		t.Fatalf("report missing geminiApp session:\n%s", out.String())
+	}
+
+	embedded, err := Parse([]byte(strings.Replace(raw, "deliveryTimeoutSeconds: 45", "deliveryTimeoutSeconds: 45\n    embeddedRelay: true", 1)), f.platform)
+	if err != nil || !embedded.Runtimes.GeminiApp.EmbeddedRelay {
+		t.Fatalf("embeddedRelay Parse: cfg=%+v err=%v", embedded, err)
+	}
+
+	// Non-macOS platforms are rejected.
+	linuxFixture := newFixture(t, "linux")
+	if _, err := Parse([]byte(raw), linuxFixture.platform); err == nil || !strings.Contains(err.Error(), "runs on macOS") {
+		t.Fatalf("linux should reject geminiApp, got: %v", err)
+	}
+	winPlatform := Platform{
+		GOOS:       "windows",
+		Home:       `C:\Users\me`,
+		Getenv:     func(string) string { return "" },
+		DirExists:  func(string) bool { return true },
+		FileExists: func(string) bool { return true },
+	}
+	if _, err := Parse([]byte(raw), winPlatform); err == nil || !strings.Contains(err.Error(), "runs on macOS") {
+		t.Fatalf("windows should reject geminiApp, got: %v", err)
+	}
+
+	// Default bundleId, bad session, and negative timeout.
+	minimal := `version: 2
+agents:
+  gemini:
+    workspace: ~/burry-claw
+    runtime: geminiApp
+    session: ` + convID + `
+`
+	cfg, err = Parse([]byte(minimal), f.platform)
+	if err != nil || cfg.Runtimes.GeminiApp.BundleID != "com.google.GeminiMacOS" {
+		t.Fatalf("default bundleId: cfg=%+v err=%v", cfg, err)
+	}
+	badSession := strings.Replace(minimal, convID, "not-a-conv", 1)
+	if _, err := Parse([]byte(badSession), f.platform); err == nil || !strings.Contains(err.Error(), "Gemini conversation ID") {
 		t.Fatalf("bad session: %v", err)
 	}
 	negTimeout := strings.Replace(raw, "deliveryTimeoutSeconds: 45", "deliveryTimeoutSeconds: -1", 1)

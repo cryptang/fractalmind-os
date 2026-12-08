@@ -804,3 +804,69 @@ func TestFeishuUploadImageValidation(t *testing.T) {
 func strPtr(value string) *string {
 	return &value
 }
+
+func groupMention(text, openID string) *larkim.P2MessageReceiveV1 {
+	ev := buildFeishuEvent(text, "group", openID, "u1", "oc_group")
+	key := "@_user_1"
+	ev.Event.Message.Mentions = []*larkim.MentionEvent{{Key: &key}}
+	return ev
+}
+
+func TestFeishuGroupMentionFromAllowedUserReachesHandler(t *testing.T) {
+	bot, err := NewFeishuBot("app", "secret", "feishu", []string{"ou_allowed"}, "", nil)
+	if err != nil {
+		t.Fatalf("NewFeishuBot: %v", err)
+	}
+	var sent feishuSendCapture
+	bot.sendMessageFn = func(ctx context.Context, receiveIDType, receiveID, text string) error {
+		sent = feishuSendCapture{receiveIDType: receiveIDType, receiveID: receiveID, text: text}
+		return nil
+	}
+	handler := &fakeFeishuHandler{reply: "ok"}
+	bot.SetHandler(handler)
+
+	bot.handleMessageEvent(context.Background(), groupMention("@_user_1 hello", "ou_allowed"))
+	if !handler.called {
+		t.Fatalf("expected handler for an allowed @-mention in a group")
+	}
+	data, ok := handler.last.Data.(map[string]interface{})
+	if !ok || data["text"] != "hello" {
+		t.Fatalf("expected mention placeholder stripped, got %v", handler.last.Data)
+	}
+	if sent.receiveID != "" && sent.receiveID != "oc_group" {
+		t.Fatalf("expected any reply in the group chat, got %q", sent.receiveID)
+	}
+}
+
+func TestFeishuGroupMessageWithoutMentionIsIgnored(t *testing.T) {
+	bot, err := NewFeishuBot("app", "secret", "feishu", []string{"ou_allowed"}, "", nil)
+	if err != nil {
+		t.Fatalf("NewFeishuBot: %v", err)
+	}
+	handler := &fakeFeishuHandler{reply: "ok"}
+	bot.SetHandler(handler)
+
+	bot.handleMessageEvent(context.Background(), buildFeishuEvent("hello", "group", "ou_allowed", "u1", "oc_group"))
+	if handler.called {
+		t.Fatalf("expected group message without a mention to be ignored")
+	}
+}
+
+func TestFeishuGroupMentionFromStrangerGetsNoReply(t *testing.T) {
+	bot, err := NewFeishuBot("app", "secret", "feishu", []string{"ou_allowed"}, "", nil)
+	if err != nil {
+		t.Fatalf("NewFeishuBot: %v", err)
+	}
+	sendCalls := 0
+	bot.sendMessageFn = func(ctx context.Context, receiveIDType, receiveID, text string) error {
+		sendCalls++
+		return nil
+	}
+	handler := &fakeFeishuHandler{reply: "ok"}
+	bot.SetHandler(handler)
+
+	bot.handleMessageEvent(context.Background(), groupMention("@_user_1 hello", "ou_stranger"))
+	if handler.called || sendCalls != 0 {
+		t.Fatalf("expected silence for a stranger in a group, handler=%v sends=%d", handler.called, sendCalls)
+	}
+}

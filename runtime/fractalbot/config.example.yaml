@@ -39,6 +39,13 @@ channels:
 # Only needed when `codex` is not on the gateway's PATH.
 # runtimes:
 #   codexApp: {codex: ~/.local/bin/codex}
+#   # Preferred: the DSH FractalBot bridge plugin owns this private Unix socket.
+#   # It queues a followup behind an active turn; no debugging port is needed.
+#   deepseekHarness: {bridgeSocket: ~/.dsh/run/fractalbot.sock}
+#   # Its Assign terminal watcher (and a heartbeatRun) has a 45-minute default.
+#   # deepseekHarness: {bridgeSocket: ~/.dsh/run/fractalbot.sock, completionTimeoutSeconds: 2700}
+#   # Optional compatibility fallback only when the bridge socket is absent:
+#   # deepseekHarness: {bridgeSocket: ~/.dsh/run/fractalbot.sock, cdpEndpoint: http://127.0.0.1:9224}
 
 # ── Agents: who receives messages and schedules ─────────────
 agents:
@@ -52,6 +59,11 @@ agents:
     workspace: ~/workspace/researcher
     runtime: claudeDesktop
     channels: [telegram.main]
+
+  # harness:                    # a named DeepSeek Harness Desktop session
+  #   workspace: ~/workspace/harness
+  #   runtime: deepseekHarness
+  #   channels: [telegram.main]
 
   # builder:                    # a tmux agent run by agent-manager
   #   workspace: ~/workspace/builder

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -177,6 +178,130 @@ func TestRunRelayAntigravity(t *testing.T) {
 	buf.Reset()
 	if code := runWithContext(context.Background(), []string{"--config", configPath, "relay", "--agent", "burry"}, &buf); code != 0 || !strings.Contains(buf.String(), "already consumes") {
 		t.Fatalf("already running: code=%d output=%q", code, buf.String())
+	}
+}
+
+func TestRunRelayGeminiApp(t *testing.T) {
+	dir := t.TempDir()
+	ws := filepath.Join(dir, "gemini")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const convID = "c_0123456789abcdef"
+	configPath := filepath.Join(dir, "config.yaml")
+	contents := "version: 2\ndataDir: " + filepath.Join(dir, "data") + "\n" +
+		"runtimes:\n  geminiApp: {bundleId: com.google.GeminiMacOS, deliveryTimeoutSeconds: 45}\n" +
+		"agents:\n  gemini: {workspace: " + ws + ", runtime: geminiApp, session: " + convID + "}\n"
+	if err := os.WriteFile(configPath, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	useV2Host(t, "")
+	cfg, err := configv2.Load(configPath, v2Platform())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	original := geminiAppRelayFn
+	t.Cleanup(func() { geminiAppRelayFn = original })
+	called := false
+	geminiAppRelayFn = func(_ context.Context, opts localruntime.GeminiAppRelayOptions) error {
+		called = true
+		if opts.Inbox != cfg.Paths().Inbox("gemini") || opts.Session != convID || opts.BundleID != "com.google.GeminiMacOS" {
+			t.Fatalf("unexpected geminiApp relay options: %#v", opts)
+		}
+		if opts.DeliveryTimeout != 45*time.Second || opts.PollInterval != 250*time.Millisecond || !opts.Once {
+			t.Fatalf("unexpected geminiApp relay timing: %#v", opts)
+		}
+		return nil
+	}
+	var buf bytes.Buffer
+	code := runWithContext(context.Background(), []string{"--config", configPath, "relay", "--agent", "gemini", "--poll-interval", "250ms", "--once"}, &buf)
+	if code != 0 || !called {
+		t.Fatalf("code=%d called=%t output=%q", code, called, buf.String())
+	}
+
+	wd, _ := os.Getwd()
+	t.Cleanup(func() { os.Chdir(wd) })
+	if err := os.Chdir(ws); err != nil {
+		t.Fatal(err)
+	}
+	called = false
+	if code := runWithContext(context.Background(), []string{"--config", configPath, "relay", "--poll-interval", "250ms", "--once"}, &buf); code != 0 || !called {
+		t.Fatalf("workspace match: code=%d output=%q", code, buf.String())
+	}
+
+	geminiAppRelayFn = func(context.Context, localruntime.GeminiAppRelayOptions) error {
+		return fmt.Errorf("%w (pid 789)", localruntime.ErrRelayRunning)
+	}
+	buf.Reset()
+	if code := runWithContext(context.Background(), []string{"--config", configPath, "relay", "--agent", "gemini"}, &buf); code != 0 || !strings.Contains(buf.String(), "already consumes") {
+		t.Fatalf("already running: code=%d output=%q", code, buf.String())
+	}
+}
+
+func TestStartEmbeddedGeminiAppRelays(t *testing.T) {
+	original := geminiAppRelayFn
+	t.Cleanup(func() { geminiAppRelayFn = original })
+
+	cfg := &configv2.Config{
+		DataDir: t.TempDir(),
+		Runtimes: configv2.Runtimes{GeminiApp: configv2.GeminiAppRuntime{
+			BundleID:               "com.google.GeminiMacOS.beta",
+			DeliveryTimeoutSeconds: 45,
+		}},
+		Agents: map[string]configv2.Agent{
+			"one":   {Runtime: configv2.RuntimeGeminiApp, Session: "c_0123456789abcdef"},
+			"two":   {Runtime: configv2.RuntimeGeminiApp, Session: "c_abcdef0123456789"},
+			"other": {Runtime: configv2.RuntimeClaudeDesktop},
+		},
+	}
+	logger := log.New(io.Discard, "", 0)
+	called := make(chan localruntime.GeminiAppRelayOptions, 2)
+	geminiAppRelayFn = func(ctx context.Context, opts localruntime.GeminiAppRelayOptions) error {
+		called <- opts
+		<-ctx.Done()
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	wait := startEmbeddedGeminiAppRelays(ctx, cfg, logger)
+	select {
+	case <-called:
+		t.Fatal("embedded relay started while disabled")
+	case <-time.After(25 * time.Millisecond):
+	}
+	wait()
+
+	cfg.Runtimes.GeminiApp.EmbeddedRelay = true
+	wait = startEmbeddedGeminiAppRelays(ctx, cfg, logger)
+	seen := map[string]bool{}
+	for range 2 {
+		select {
+		case opts := <-called:
+			if opts.BundleID != "com.google.GeminiMacOS.beta" || opts.DeliveryTimeout != 45*time.Second || opts.Logf == nil {
+				t.Fatalf("unexpected embedded relay options: %#v", opts)
+			}
+			seen[opts.Inbox] = true
+		case <-time.After(time.Second):
+			t.Fatal("embedded relays did not start")
+		}
+	}
+	for _, name := range []string{"one", "two"} {
+		if !seen[cfg.Paths().Inbox(name)] {
+			t.Fatalf("missing embedded relay for %s: %#v", name, seen)
+		}
+	}
+
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("embedded relays did not stop with the gateway context")
 	}
 }
 

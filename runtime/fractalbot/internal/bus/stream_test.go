@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/channels"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/pkg/protocol"
@@ -21,12 +22,16 @@ type recordingSender struct {
 		receiverID string
 		threadTS   string
 	}
-	err error
+	err            error
+	rejectCanceled bool
 }
 
 func (s *recordingSender) Send(ctx context.Context, channelName string, msg channels.OutboundMessage) (*channels.SendResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.rejectCanceled && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -216,6 +221,40 @@ func TestStreamingSenderErrorIsNonFatal(t *testing.T) {
 	}
 	if reply != "final" {
 		t.Fatalf("expected final reply 'final', got %q", reply)
+	}
+}
+
+func TestStreamingBackgroundProgressSurvivesInboundCancellation(t *testing.T) {
+	sender := &recordingSender{rejectCanceled: true}
+	release := make(chan struct{})
+	progressed := make(chan struct{})
+	handler := &fakeStreamingHandler{streamFn: func(ctx context.Context, msg *protocol.Message, sink channels.ReplySink) (string, error) {
+		sink.Ack("received")
+		go func() {
+			<-release
+			sink.Progress("terminal failure")
+			close(progressed)
+		}()
+		return "", nil
+	}}
+	b := New(handler, sender, 8, 8)
+	b.Start()
+	defer func() { b.Close(); b.Wait() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	if _, err := b.HandleIncoming(ctx, feishuInbound("oc_abc", "cli_x", "")); err != nil {
+		t.Fatalf("initial acknowledgment: %v", err)
+	}
+	cancel() // mirrors a gateway request ending after it was acknowledged
+	close(release)
+	select {
+	case <-progressed:
+	case <-time.After(time.Second):
+		t.Fatal("background progress did not run")
+	}
+	got := sender.texts()
+	if len(got) != 2 || got[1] != "terminal failure" {
+		t.Fatalf("background progress used a canceled inbound context: %v", got)
 	}
 }
 

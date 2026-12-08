@@ -116,6 +116,15 @@ func (r Report) Write(w io.Writer) {
 			fmt.Fprintf(w, "    Codex thread %s\n", a.Session)
 		case RuntimeAntigravity:
 			fmt.Fprintf(w, "    Antigravity conversation %s (inbox %s)\n", a.Session, paths.Inbox(name))
+		case RuntimeGeminiApp:
+			fmt.Fprintf(w, "    Gemini App conversation %s (inbox %s, embeddedRelay %t)\n", a.Session, paths.Inbox(name), cfg.Runtimes.GeminiApp.EmbeddedRelay)
+		case RuntimeDeepSeekHarness:
+			if socket := cfg.Runtimes.DeepSeekHarness.BridgeSocket; socket != "" {
+				fmt.Fprintf(w, "    DeepSeek Harness bridge %s\n", socket)
+			}
+			if endpoint := cfg.Runtimes.DeepSeekHarness.CDPEndpoint; endpoint != "" {
+				fmt.Fprintf(w, "    DeepSeek Harness CDP fallback %s\n", endpoint)
+			}
 		case RuntimeAgentManager:
 			fmt.Fprintf(w, "    agent-manager agent %s via %s\n", a.Session, cfg.AgentManagerScript(a))
 		}

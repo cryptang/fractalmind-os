@@ -247,8 +247,18 @@ type replySink struct {
 // progress updates through the same channel they arrived on.
 func (b *MessageBus) newReplySink(inMsg *InboundMessage) channels.ReplySink {
 	channel, outMsg := b.outboundTarget(inMsg.Message)
+	ctx := inMsg.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	} else {
+		// A streaming handler may legitimately finish its immediate inbound
+		// work before a background terminal watcher reports failure. Preserve
+		// values for channel instrumentation, but do not let the request's
+		// cancellation suppress that later sender notification.
+		ctx = context.WithoutCancel(ctx)
+	}
 	return &replySink{
-		ctx:     inMsg.Ctx,
+		ctx:     ctx,
 		sender:  b.sender,
 		channel: channel,
 		msg:     outMsg,
@@ -292,22 +302,24 @@ func (b *MessageBus) outboundTarget(msg *protocol.Message) (string, channels.Out
 }
 
 func (s *replySink) Ack(text string) {
-	if strings.TrimSpace(text) == "" {
-		return
-	}
-	s.msg.Text = text
-	if _, err := s.sender.Send(s.ctx, s.channel, s.msg); err != nil {
-		log.Printf("[bus] replySink ack send failed: %v", err)
-	}
+	s.send("ack", text)
 }
 
 func (s *replySink) Progress(text string) {
+	s.send("progress", text)
+}
+
+func (s *replySink) send(kind, text string) {
 	if strings.TrimSpace(text) == "" {
 		return
 	}
-	s.msg.Text = text
-	if _, err := s.sender.Send(s.ctx, s.channel, s.msg); err != nil {
-		log.Printf("[bus] replySink progress send failed: %v", err)
+	// Keep the sink immutable: a background terminal watcher can report
+	// progress after HandleIncomingStream returned, so mutating the shared
+	// OutboundMessage would race an acknowledgement or another update.
+	msg := s.msg
+	msg.Text = text
+	if _, err := s.sender.Send(s.ctx, s.channel, msg); err != nil {
+		log.Printf("[bus] replySink %s send failed: %v", kind, err)
 	}
 }
 

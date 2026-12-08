@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -35,6 +36,7 @@ var heartbeatCronResetFn = resetHeartbeatCronViaGatewayAPI
 var heartbeatOutcomeFn = reportHeartbeatOutcomeViaGatewayAPI
 var relayFn = localruntime.RunRelay
 var antigravityRelayFn = localruntime.RunAntigravityRelay
+var geminiAppRelayFn = localruntime.RunGeminiAppRelay
 
 // stringSliceFlag implements flag.Value so a flag can be specified multiple
 // times (e.g. --image a.png --image b.png) and accumulate into a slice.
@@ -144,6 +146,9 @@ func runWithContext(ctx context.Context, args []string, out io.Writer) int {
 	if isV2Command(fs.Args()) {
 		return runV2Command(*configPath, fs.Args(), out)
 	}
+	if len(fs.Args()) > 0 && strings.EqualFold(strings.TrimSpace(fs.Args()[0]), "mcp") {
+		return runMCPCommand(ctx, strings.TrimSpace(*configPath), *portOverride, fs.Args()[1:], out)
+	}
 
 	p := v2Platform()
 	path := strings.TrimSpace(*configPath)
@@ -199,6 +204,14 @@ func runGateway(ctx context.Context, cfg *configv2.Config, out io.Writer, logger
 		logger.Printf("failed to initialize gateway: %v", err)
 		return 1
 	}
+	// Embedded Gemini relays share the gateway lifetime, but run independently
+	// so a busy Gemini conversation cannot delay channel polling or delivery.
+	relayCtx, cancelRelays := context.WithCancel(ctx)
+	waitRelays := startEmbeddedGeminiAppRelays(relayCtx, cfg, logger)
+	defer func() {
+		cancelRelays()
+		waitRelays()
+	}()
 	if err := server.Start(ctx); err != nil {
 		logger.Printf("gateway error: %v", err)
 		if err := server.Stop(); err != nil {
@@ -211,6 +224,38 @@ func runGateway(ctx context.Context, cfg *configv2.Config, out io.Writer, logger
 		return 1
 	}
 	return 0
+}
+
+// startEmbeddedGeminiAppRelays starts one durable relay per geminiApp agent
+// when configured. Its returned function waits for all relays to release their
+// inbox locks; callers must cancel ctx before invoking it.
+func startEmbeddedGeminiAppRelays(ctx context.Context, cfg *configv2.Config, logger *log.Logger) func() {
+	if cfg == nil || !cfg.Runtimes.GeminiApp.EmbeddedRelay {
+		return func() {}
+	}
+
+	var wg sync.WaitGroup
+	for name, agent := range cfg.Agents {
+		if agent.Runtime != configv2.RuntimeGeminiApp {
+			continue
+		}
+		name, agent := name, agent
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := geminiAppRelayFn(ctx, localruntime.GeminiAppRelayOptions{
+				Inbox:           cfg.Paths().Inbox(name),
+				Session:         agent.Session,
+				BundleID:        cfg.Runtimes.GeminiApp.BundleID,
+				DeliveryTimeout: time.Duration(cfg.Runtimes.GeminiApp.DeliveryTimeoutSeconds) * time.Second,
+				Logf:            logger.Printf,
+			})
+			if err != nil && !errors.Is(err, context.Canceled) {
+				logger.Printf("geminiApp embedded relay for %s stopped: %v", name, err)
+			}
+		}()
+	}
+	return wg.Wait
 }
 
 func runCommand(ctx context.Context, cfg *configv2.Config, args []string, out io.Writer, logger *log.Logger) int {
@@ -233,13 +278,13 @@ func runCommand(ctx context.Context, cfg *configv2.Config, args []string, out io
 	}
 }
 
-// runRelayCommand moves a Claude Desktop or Antigravity agent's inbox into its
-// session. The agent is named with --agent, or found by the current directory
-// matching its workspace.
+// runRelayCommand moves a Claude Desktop, Antigravity, or Gemini App agent's
+// inbox into its session. The agent is named with --agent, or found by the
+// current directory matching its workspace.
 func runRelayCommand(ctx context.Context, cfg *configv2.Config, args []string, out io.Writer, logger *log.Logger) int {
 	relayFS := flag.NewFlagSet("relay", flag.ContinueOnError)
 	relayFS.SetOutput(out)
-	agentName := relayFS.String("agent", "", "claudeDesktop or antigravity agent to relay for (default: the agent whose workspace is the current directory)")
+	agentName := relayFS.String("agent", "", "claudeDesktop, antigravity or geminiApp agent to relay for (default: the agent whose workspace is the current directory)")
 	pollInterval := relayFS.Duration("poll-interval", 500*time.Millisecond, "inbox polling interval")
 	once := relayFS.Bool("once", false, "process queued envelopes once and exit")
 	if err := relayFS.Parse(args); err != nil {
@@ -277,6 +322,17 @@ func runRelayCommand(ctx context.Context, cfg *configv2.Config, args []string, o
 			Logf:            logger.Printf,
 		}
 		err = antigravityRelayFn(ctx, opts)
+	case configv2.RuntimeGeminiApp:
+		opts := localruntime.GeminiAppRelayOptions{
+			Inbox:           cfg.Paths().Inbox(name),
+			Session:         agent.Session,
+			BundleID:        cfg.Runtimes.GeminiApp.BundleID,
+			DeliveryTimeout: time.Duration(cfg.Runtimes.GeminiApp.DeliveryTimeoutSeconds) * time.Second,
+			PollInterval:    *pollInterval,
+			Once:            *once,
+			Logf:            logger.Printf,
+		}
+		err = geminiAppRelayFn(ctx, opts)
 	}
 	if err != nil {
 		if errors.Is(err, localruntime.ErrRelayRunning) {
@@ -290,14 +346,14 @@ func runRelayCommand(ctx context.Context, cfg *configv2.Config, args []string, o
 }
 
 func isRelayRuntime(rt string) bool {
-	return rt == configv2.RuntimeClaudeDesktop || rt == configv2.RuntimeAntigravity
+	return rt == configv2.RuntimeClaudeDesktop || rt == configv2.RuntimeAntigravity || rt == configv2.RuntimeGeminiApp
 }
 
-// relayAgent picks the claudeDesktop or antigravity agent a relay serves.
+// relayAgent picks the claudeDesktop, antigravity, or geminiApp agent a relay serves.
 func relayAgent(cfg *configv2.Config, named string) (string, error) {
 	if named != "" {
 		if a, ok := cfg.Agents[named]; !ok || !isRelayRuntime(a.Runtime) {
-			return "", fmt.Errorf("--agent %s is not a claudeDesktop or antigravity agent", named)
+			return "", fmt.Errorf("--agent %s is not a claudeDesktop, antigravity or geminiApp agent", named)
 		}
 		return named, nil
 	}
@@ -317,9 +373,9 @@ func relayAgent(cfg *configv2.Config, named string) (string, error) {
 	case 1:
 		return matches[0], nil
 	case 0:
-		return "", errors.New("no claudeDesktop or antigravity agent uses this directory as its workspace; pass --agent")
+		return "", errors.New("no claudeDesktop, antigravity or geminiApp agent uses this directory as its workspace; pass --agent")
 	default:
-		return "", fmt.Errorf("several claudeDesktop or antigravity agents use this workspace (%s); pass --agent", strings.Join(matches, ", "))
+		return "", fmt.Errorf("several claudeDesktop, antigravity or geminiApp agents use this workspace (%s); pass --agent", strings.Join(matches, ", "))
 	}
 }
 
@@ -571,7 +627,11 @@ func sendMessageWithReceiverViaGatewayAPI(ctx context.Context, cfg *configv2.Con
 	}
 	request.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	// Bypass HTTP_PROXY/HTTPS_PROXY for loopback gateway API requests.
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: nil},
+		Timeout:   10 * time.Second,
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return fmt.Errorf("request %s failed: %w", endpoint, err)
@@ -664,7 +724,11 @@ func callHeartbeatJobAPI(ctx context.Context, cfg *configv2.Config, method, jobI
 		request.Header.Set("Content-Type", "application/json")
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	// Bypass HTTP_PROXY/HTTPS_PROXY for loopback gateway API requests.
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: nil},
+		Timeout:   10 * time.Second,
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return fmt.Errorf("request %s failed: %w", endpoint, err)

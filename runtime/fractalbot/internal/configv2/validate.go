@@ -3,6 +3,7 @@ package configv2
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"path"
 	"regexp"
 	"sort"
@@ -13,8 +14,10 @@ import (
 )
 
 var (
-	namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
-	uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	namePattern       = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+	uuidPattern       = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	geminiConvPattern = regexp.MustCompile(`^c_[0-9a-f]{8,64}$`)
+	dshSessionPattern = regexp.MustCompile(`^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 )
 
 const (
@@ -79,6 +82,17 @@ func (c *Config) normalize(p Platform) error {
 			c.Runtimes.Antigravity.AgentAPI = expanded
 		}
 	}
+	c.Runtimes.GeminiApp.BundleID = strings.TrimSpace(c.Runtimes.GeminiApp.BundleID)
+	if c.Runtimes.GeminiApp.BundleID == "" {
+		c.Runtimes.GeminiApp.BundleID = "com.google.GeminiMacOS"
+	}
+	if socket := c.Runtimes.DeepSeekHarness.BridgeSocket; socket != "" {
+		if expanded, err := p.ExpandPath(socket); err != nil {
+			ps.add("runtimes.deepseekHarness.bridgeSocket: %v", err)
+		} else {
+			c.Runtimes.DeepSeekHarness.BridgeSocket = expanded
+		}
+	}
 	if c.Runtimes.AgentManager.Script == "" {
 		c.Runtimes.AgentManager.Script = DefaultAgentManagerScript
 	}
@@ -124,7 +138,7 @@ func (c *Config) validate(p Platform) error {
 
 func (c *Config) validateRuntimes(ps *problems) {
 	r := c.Runtimes
-	if r.ClaudeDesktop.DeliveryTimeoutSeconds < 0 || r.CodexApp.DeliveryTimeoutSeconds < 0 || r.Antigravity.DeliveryTimeoutSeconds < 0 || r.AgentManager.AssignTimeoutSeconds < 0 {
+	if r.ClaudeDesktop.DeliveryTimeoutSeconds < 0 || r.CodexApp.DeliveryTimeoutSeconds < 0 || r.DeepSeekHarness.DeliveryTimeoutSeconds < 0 || r.DeepSeekHarness.CompletionTimeoutSeconds < 0 || r.Antigravity.DeliveryTimeoutSeconds < 0 || r.GeminiApp.DeliveryTimeoutSeconds < 0 || r.AgentManager.AssignTimeoutSeconds < 0 {
 		ps.add("runtimes: timeouts must not be negative")
 	}
 	if script := r.AgentManager.Script; strings.Contains(script, "..") {
@@ -144,14 +158,14 @@ func (c *Config) validateAgents(ps *problems, p Platform) map[string][]string {
 			ps.add("%s: agent names use lower-case letters, digits, hyphens and underscores", prefix)
 		}
 		switch a.Runtime {
-		case RuntimeClaudeDesktop, RuntimeCodexApp, RuntimeAntigravity, RuntimeAgentManager:
+		case RuntimeClaudeDesktop, RuntimeCodexApp, RuntimeDeepSeekHarness, RuntimeAntigravity, RuntimeGeminiApp, RuntimeAgentManager:
 			if reason := p.runtimeSupport(a.Runtime); reason != "" {
 				ps.add("%s.runtime: %s", prefix, reason)
 			}
 		case "":
-			ps.add("%s.runtime: required (claudeDesktop, codexApp, antigravity or agentManager)", prefix)
+			ps.add("%s.runtime: required (claudeDesktop, codexApp, deepseekHarness, antigravity, geminiApp or agentManager)", prefix)
 		default:
-			ps.add("%s.runtime: unsupported runtime %q (use claudeDesktop, codexApp, antigravity or agentManager)", prefix, a.Runtime)
+			ps.add("%s.runtime: unsupported runtime %q (use claudeDesktop, codexApp, deepseekHarness, antigravity, geminiApp or agentManager)", prefix, a.Runtime)
 		}
 		if a.Workspace == "" {
 			ps.add("%s.workspace: required", prefix)
@@ -167,9 +181,27 @@ func (c *Config) validateAgents(ps *problems, p Platform) map[string][]string {
 			if !uuidPattern.MatchString(a.Session) {
 				ps.add("%s.session: antigravity agents need the Antigravity conversation ID (a lower-case UUID)", prefix)
 			}
+		case RuntimeGeminiApp:
+			if !geminiConvPattern.MatchString(a.Session) {
+				ps.add("%s.session: geminiApp agents need the Gemini conversation ID (c_<hex>)", prefix)
+			}
 		case RuntimeClaudeDesktop:
 			if a.Session != "" {
 				ps.add("%s.session: claudeDesktop agents have no session", prefix)
+			}
+		case RuntimeDeepSeekHarness:
+			if !dshSessionPattern.MatchString(a.Session) {
+				ps.add("%s.session: deepseekHarness agents need the DeepSeek Harness session ID (session-<lower-case UUID>)", prefix)
+			}
+			bridgeSocket := strings.TrimSpace(c.Runtimes.DeepSeekHarness.BridgeSocket)
+			cdpEndpoint := strings.TrimSpace(c.Runtimes.DeepSeekHarness.CDPEndpoint)
+			if bridgeSocket == "" && cdpEndpoint == "" {
+				ps.add("runtimes.deepseekHarness: bridgeSocket or cdpEndpoint is required when an agent uses deepseekHarness")
+			}
+			if cdpEndpoint != "" {
+				if err := validateDeepSeekHarnessEndpoint(cdpEndpoint); err != nil {
+					ps.add("runtimes.deepseekHarness.cdpEndpoint: %v", err)
+				}
 			}
 		case RuntimeAgentManager:
 			if !namePattern.MatchString(a.Session) {
@@ -191,6 +223,20 @@ func (c *Config) validateAgents(ps *problems, p Platform) map[string][]string {
 		}
 	}
 	return bound
+}
+
+func validateDeepSeekHarnessEndpoint(raw string) error {
+	endpoint := strings.TrimSpace(raw)
+	parsed, err := url.ParseRequestURI(endpoint)
+	if err != nil || parsed.Scheme != "http" || parsed.Host == "" || parsed.User != nil {
+		return errors.New("must be an unauthenticated http loopback URL")
+	}
+	switch strings.ToLower(parsed.Hostname()) {
+	case "127.0.0.1", "::1", "localhost":
+		return nil
+	default:
+		return errors.New("must use localhost, 127.0.0.1, or ::1")
+	}
 }
 
 // channelInstances returns every configured `type.name`.
@@ -335,8 +381,8 @@ func (c *Config) validateSchedules(ps *problems, p Platform) {
 				ps.add("%s: set exactly one of prompt and promptFile", prefix)
 			}
 		case modeHeartbeatRun:
-			if ok && agent.Runtime != RuntimeAgentManager {
-				ps.add("%s.mode: heartbeatRun needs an agentManager agent", prefix)
+			if ok && agent.Runtime != RuntimeAgentManager && agent.Runtime != RuntimeDeepSeekHarness {
+				ps.add("%s.mode: heartbeatRun needs an agentManager or deepseekHarness agent", prefix)
 			}
 			if j.Prompt != "" && j.PromptFile != "" {
 				ps.add("%s: set at most one of prompt and promptFile", prefix)
