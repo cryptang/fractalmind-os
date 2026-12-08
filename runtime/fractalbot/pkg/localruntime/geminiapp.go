@@ -83,7 +83,7 @@ type GeminiAppRelayOptions struct {
 	DeliveryTimeout time.Duration
 	PollInterval    time.Duration
 	// Batch controls durable inbox batching and deduplication behavior.
-	Batch           BatchOptions
+	Batch BatchOptions
 	// Once processes what is queued and returns.
 	Once bool
 	Logf func(string, ...any)

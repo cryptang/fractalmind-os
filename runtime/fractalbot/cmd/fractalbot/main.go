@@ -246,10 +246,10 @@ func startEmbeddedGeminiAppRelays(ctx context.Context, cfg *configv2.Config, log
 			err := geminiAppRelayFn(ctx, localruntime.GeminiAppRelayOptions{
 				Inbox:           cfg.Paths().Inbox(name),
 				Session:         agent.Session,
-			BundleID:        cfg.Runtimes.GeminiApp.BundleID,
-			DeliveryTimeout: time.Duration(cfg.Runtimes.GeminiApp.DeliveryTimeoutSeconds) * time.Second,
-			Batch:           relayBatchOptions(cfg),
-			Logf:            logger.Printf,
+				BundleID:        cfg.Runtimes.GeminiApp.BundleID,
+				DeliveryTimeout: time.Duration(cfg.Runtimes.GeminiApp.DeliveryTimeoutSeconds) * time.Second,
+				Batch:           relayBatchOptions(cfg),
+				Logf:            logger.Printf,
 			})
 			if err != nil && !errors.Is(err, context.Canceled) {
 				logger.Printf("geminiApp embedded relay for %s stopped: %v", name, err)
