@@ -172,33 +172,11 @@ func (m *Manager) Stop() error {
 // It performs a synchronous send with rate limiting and returns result metadata.
 // Returns error if the channel is not found.
 func (m *Manager) Send(ctx context.Context, channelName string, msg OutboundMessage) (*SendResult, error) {
-	requestedChannel := strings.TrimSpace(channelName)
-	if strings.EqualFold(requestedChannel, "feishu") {
-		resolvedChannel, err := m.resolveFeishuOutboundChannel(msg.ReceiverID)
-		if err != nil {
-			return nil, err
-		}
-		channelName = resolvedChannel
-	} else if strings.HasPrefix(strings.ToLower(requestedChannel), "feishu/") {
-		// Named Feishu channels are an implementation detail. Require and verify
-		// the App ID even when one is named explicitly so an API/CLI caller cannot
-		// accidentally send a reply through a bot other than the one that received
-		// the inbound event.
-		if strings.TrimSpace(msg.ReceiverID) == "" {
-			return nil, errors.New("feishu receiver_id is required for a named Feishu bot")
-		}
-		resolvedChannel, err := m.resolveFeishuOutboundChannel(msg.ReceiverID)
-		if err != nil {
-			return nil, err
-		}
-		if !strings.EqualFold(requestedChannel, resolvedChannel) {
-			return nil, errors.New("feishu receiver_id does not match the requested bot")
-		}
-		// Use the registered spelling from the receiver map. This also allows the
-		// CLI's normalized channel argument to address a config instance name
-		// containing uppercase characters.
-		channelName = resolvedChannel
+	resolved, err := m.ResolveOutboundChannel(channelName, msg.ReceiverID)
+	if err != nil {
+		return nil, err
 	}
+	channelName = strings.Replace(resolved, "feishu.", "feishu/", 1)
 	w, ok := m.workers[channelName]
 	if !ok {
 		// Fallback to direct send if worker not started yet
@@ -209,6 +187,45 @@ func (m *Manager) Send(ctx context.Context, channelName string, msg OutboundMess
 		return ch.Send(ctx, msg)
 	}
 	return w.sendSync(ctx, msg)
+}
+
+// ResolveOutboundChannel returns the canonical persisted channel identity for
+// an outbound send. In particular a Feishu receiver is resolved to the named
+// bot identity (feishu.<name>) before a durable outbox entry is created, so
+// quiet-hour rules and dedupe never treat multiple Feishu bots as one.
+func (m *Manager) ResolveOutboundChannel(channelName, receiverID string) (string, error) {
+	requestedChannel := strings.ToLower(strings.TrimSpace(channelName))
+	if requestedChannel == "feishu" {
+		resolvedChannel, err := m.resolveFeishuOutboundChannel(receiverID)
+		if err != nil {
+			return "", err
+		}
+		return strings.Replace(resolvedChannel, "feishu/", "feishu.", 1), nil
+	}
+	if strings.HasPrefix(requestedChannel, "feishu.") {
+		requestedChannel = strings.Replace(requestedChannel, "feishu.", "feishu/", 1)
+	}
+	if strings.HasPrefix(requestedChannel, "feishu/") {
+		// Named Feishu channels are an implementation detail. Require and verify
+		// the App ID even when one is named explicitly so an API/CLI caller cannot
+		// accidentally send a reply through a bot other than the one that received
+		// the inbound event.
+		if strings.TrimSpace(receiverID) == "" {
+			return "", errors.New("feishu receiver_id is required for a named Feishu bot")
+		}
+		resolvedChannel, err := m.resolveFeishuOutboundChannel(receiverID)
+		if err != nil {
+			return "", err
+		}
+		if !strings.EqualFold(requestedChannel, resolvedChannel) {
+			return "", errors.New("feishu receiver_id does not match the requested bot")
+		}
+		// Use the registered spelling from the receiver map. This also allows the
+		// CLI's normalized channel argument to address a config instance name
+		// containing uppercase characters.
+		return strings.Replace(resolvedChannel, "feishu/", "feishu.", 1), nil
+	}
+	return requestedChannel, nil
 }
 
 func (m *Manager) resolveFeishuOutboundChannel(receiverID string) (string, error) {

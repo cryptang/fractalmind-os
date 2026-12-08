@@ -3,8 +3,20 @@
 # After editing, run `fractalbot config check`, then `fractalbot reload`.
 
 version: 2
-dataDir: ~/.fractalbot          # inboxes, dedupe, polling offsets, schedule state
+dataDir: ~/.fractalbot          # inboxes, dedupe, polling offsets, schedule state, outbox
 timezone: Asia/Shanghai
+
+# Replies stay synchronous. Set deliveryMode: outbox to queue proactive
+# sends in <dataDir>/outbox (retry, dedupe, quiet hours). A single send can
+# still opt in with --async or delivery_mode=outbox, or stay immediate with
+# delivery_mode=sync.
+# deliveryMode: sync
+# outbox: {maxAttempts: 5, baseDelay: 500ms, maxDelay: 8s}
+# quietHours:
+#   - channel: telegram.main
+#     timezone: Asia/Shanghai
+#     start: "22:00"
+#     end: "08:00"
 
 # ── Channels: how to reach each chat platform ───────────────
 channels:

@@ -51,8 +51,52 @@ type Config struct {
 	Agents    map[string]Agent `yaml:"agents,omitempty"`
 	Schedules Schedules        `yaml:"schedules,omitempty"`
 
+	// DeliveryMode is sync (default) or outbox. Outbox queues proactive sends
+	// in <dataDir>/outbox. Immediate replies stay synchronous unless a send
+	// opts in with --async or delivery_mode outbox, or this field is outbox.
+	DeliveryMode string `yaml:"deliveryMode,omitempty"`
+	// Outbox tunes retries for the durable queue.
+	Outbox Outbox `yaml:"outbox,omitempty"`
+	// QuietHours hold non-urgent queued notifications until the window ends.
+	QuietHours []QuietWindow `yaml:"quietHours,omitempty"`
+
 	// Path is the file this configuration was loaded from.
 	Path string `yaml:"-"`
+}
+
+// Delivery modes.
+const (
+	DeliverySync   = "sync"
+	DeliveryOutbox = "outbox"
+)
+
+// Default retry budget for the durable outbox. The synchronous channel path
+// keeps its own in-memory retries and is unchanged.
+const (
+	DefaultOutboxMaxAttempts = 5
+	DefaultOutboxBaseDelay   = "500ms"
+	DefaultOutboxMaxDelay    = "8s"
+)
+
+// Outbox is the durable queue's retry budget.
+type Outbox struct {
+	// MaxAttempts counts failed deliveries before the entry is dead-lettered.
+	MaxAttempts int `yaml:"maxAttempts,omitempty"`
+	// BaseDelay and MaxDelay are Go durations. Backoff is base * 2^(n-1).
+	BaseDelay string `yaml:"baseDelay,omitempty"`
+	MaxDelay  string `yaml:"maxDelay,omitempty"`
+}
+
+// QuietWindow is a local-time range. A window that passes midnight, such as
+// 22:00–08:00, holds notifications until end on the next morning. Channel is
+// a type or type.name. Agent limits the window to that agent. Empty channel
+// and agent apply to every queued send.
+type QuietWindow struct {
+	Channel  string `yaml:"channel,omitempty"`
+	Agent    string `yaml:"agent,omitempty"`
+	Timezone string `yaml:"timezone,omitempty"`
+	Start    string `yaml:"start"`
+	End      string `yaml:"end"`
 }
 
 // Gateway is the local HTTP and WebSocket endpoint.

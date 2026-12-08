@@ -150,6 +150,41 @@ func TestRunMCPStdioLifecycleAndTools(t *testing.T) {
 	}
 }
 
+func TestMCPAsyncSendUsesOutbox(t *testing.T) {
+	origSend := messageSendWithReceiverFn
+	origExtras := messageSendExtrasFn
+	t.Cleanup(func() {
+		messageSendWithReceiverFn = origSend
+		messageSendExtrasFn = origExtras
+	})
+	syncCalled := false
+	messageSendWithReceiverFn = func(context.Context, *configv2.Config, string, string, string, string, []string, string, string) error {
+		syncCalled = true
+		return nil
+	}
+	var got messageExtras
+	messageSendExtrasFn = func(_ context.Context, _ *configv2.Config, channel, to, text, threadTS string, images []string, receiverID, agent string, extras messageExtras) (messageSendOutcome, error) {
+		got = extras
+		if channel != "feishu" || to != "oc_1" || text != "hi" || extras.DedupeKey != "k" || !extras.Urgent || !extras.Async {
+			t.Fatalf("args channel=%s to=%s text=%q thread=%q images=%v receiver=%s agent=%s extras=%+v", channel, to, text, threadTS, images, receiverID, agent, extras)
+		}
+		return messageSendOutcome{Status: "queued", ID: "id-1"}, nil
+	}
+	origIn, origOut := mcpStdin, mcpStdout
+	t.Cleanup(func() {
+		mcpStdin, mcpStdout = origIn, origOut
+	})
+	var stdout, stderr bytes.Buffer
+	mcpStdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fractalbot_send_message","arguments":{"channel":"feishu","to":"oc_1","text":"hi","async":true,"dedupe_key":"k","urgent":true}}}` + "\n")
+	mcpStdout = &stdout
+	if code := runMCPCommand(context.Background(), "", 0, []string{"--gateway", "127.0.0.1:18789"}, &stderr); code != 0 {
+		t.Fatalf("code=%d stderr=%q", code, stderr.String())
+	}
+	if syncCalled || !got.Async || !strings.Contains(stdout.String(), "queued feishu message to oc_1 id id-1") {
+		t.Fatalf("sync=%t extras=%+v stdout=%s", syncCalled, got, stdout.String())
+	}
+}
+
 func TestMCPNonDestructiveToolsList(t *testing.T) {
 	tests := []struct {
 		name string

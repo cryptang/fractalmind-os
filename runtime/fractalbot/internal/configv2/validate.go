@@ -96,6 +96,34 @@ func (c *Config) normalize(p Platform) error {
 	if c.Runtimes.AgentManager.Script == "" {
 		c.Runtimes.AgentManager.Script = DefaultAgentManagerScript
 	}
+	switch strings.ToLower(strings.TrimSpace(c.DeliveryMode)) {
+	case "", DeliverySync:
+		c.DeliveryMode = DeliverySync
+	case DeliveryOutbox:
+		c.DeliveryMode = DeliveryOutbox
+	default:
+		c.DeliveryMode = strings.ToLower(strings.TrimSpace(c.DeliveryMode))
+	}
+	if c.Outbox.MaxAttempts == 0 {
+		c.Outbox.MaxAttempts = DefaultOutboxMaxAttempts
+	}
+	c.Outbox.BaseDelay = strings.TrimSpace(c.Outbox.BaseDelay)
+	c.Outbox.MaxDelay = strings.TrimSpace(c.Outbox.MaxDelay)
+	if c.Outbox.BaseDelay == "" {
+		c.Outbox.BaseDelay = DefaultOutboxBaseDelay
+	}
+	if c.Outbox.MaxDelay == "" {
+		c.Outbox.MaxDelay = DefaultOutboxMaxDelay
+	}
+	for i := range c.QuietHours {
+		w := c.QuietHours[i]
+		w.Channel = strings.TrimSpace(w.Channel)
+		w.Agent = strings.TrimSpace(w.Agent)
+		w.Timezone = strings.TrimSpace(w.Timezone)
+		w.Start = strings.TrimSpace(w.Start)
+		w.End = strings.TrimSpace(w.End)
+		c.QuietHours[i] = w
+	}
 	for name, a := range c.Agents {
 		if a.Workspace != "" {
 			if ws, err := p.ExpandPath(a.Workspace); err != nil {
@@ -133,7 +161,130 @@ func (c *Config) validate(p Platform) error {
 	bound := c.validateAgents(&ps, p)
 	c.validateChannels(&ps, p, bound)
 	c.validateSchedules(&ps, p)
+	c.validateDelivery(&ps)
 	return ps.err()
+}
+
+func (c *Config) validateDelivery(ps *problems) {
+	switch c.DeliveryMode {
+	case DeliverySync, DeliveryOutbox:
+	default:
+		ps.add("deliveryMode: use sync or outbox")
+	}
+	if c.Outbox.MaxAttempts < 1 || c.Outbox.MaxAttempts > 20 {
+		ps.add("outbox.maxAttempts: must be between 1 and 20")
+	}
+	base, baseErr := time.ParseDuration(c.Outbox.BaseDelay)
+	maxDelay, maxErr := time.ParseDuration(c.Outbox.MaxDelay)
+	if baseErr != nil || base <= 0 {
+		ps.add("outbox.baseDelay: must be a positive duration")
+	}
+	if maxErr != nil || maxDelay <= 0 {
+		ps.add("outbox.maxDelay: must be a positive duration")
+	}
+	if baseErr == nil && maxErr == nil && base > 0 && maxDelay > 0 && maxDelay < base {
+		ps.add("outbox.maxDelay: must be at least baseDelay")
+	}
+	for i, w := range c.QuietHours {
+		prefix := fmt.Sprintf("quietHours[%d]", i)
+		if w.Agent != "" {
+			if _, ok := c.Agents[w.Agent]; !ok {
+				ps.add("%s.agent: %q is not a configured agent", prefix, w.Agent)
+			}
+		}
+		if w.Channel != "" && !c.quietChannelKnown(w.Channel) {
+			ps.add("%s.channel: %q is not a configured channel", prefix, w.Channel)
+		}
+		if _, _, err := ParseClock(w.Start); err != nil {
+			ps.add("%s.start: use HH:MM", prefix)
+		}
+		if _, _, err := ParseClock(w.End); err != nil {
+			ps.add("%s.end: use HH:MM", prefix)
+		}
+		if w.Start != "" && w.Start == w.End {
+			ps.add("%s: start and end must differ", prefix)
+		}
+		tz := w.Timezone
+		if tz == "" {
+			tz = c.Timezone
+		}
+		if tz == "" {
+			tz = "Local"
+		}
+		if _, err := time.LoadLocation(tz); err != nil {
+			ps.add("%s.timezone: unknown time zone %q", prefix, tz)
+		}
+	}
+}
+
+func (c *Config) quietChannelKnown(channel string) bool {
+	channel = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(channel), "/", "."))
+	instances := c.channelInstances()
+	if instances[channel] {
+		return true
+	}
+	if strings.Contains(channel, ".") {
+		return false
+	}
+	for ref := range instances {
+		typ, _, _ := strings.Cut(ref, ".")
+		if typ == channel {
+			return true
+		}
+	}
+	return false
+}
+
+// ParseClock parses a 24-hour HH:MM clock time.
+func ParseClock(value string) (hour, minute int, err error) {
+	value = strings.TrimSpace(value)
+	hourPart, minutePart, ok := strings.Cut(value, ":")
+	if !ok || hourPart == "" || minutePart == "" || strings.Contains(minutePart, ":") {
+		return 0, 0, fmt.Errorf("use HH:MM")
+	}
+	if len(hourPart) != 2 || len(minutePart) != 2 {
+		return 0, 0, fmt.Errorf("use HH:MM")
+	}
+	hour, err = parseTwoDigits(hourPart)
+	if err != nil || hour > 23 {
+		return 0, 0, fmt.Errorf("use HH:MM")
+	}
+	minute, err = parseTwoDigits(minutePart)
+	if err != nil || minute > 59 {
+		return 0, 0, fmt.Errorf("use HH:MM")
+	}
+	return hour, minute, nil
+}
+
+func parseTwoDigits(value string) (int, error) {
+	if value[0] < '0' || value[0] > '9' || value[1] < '0' || value[1] > '9' {
+		return 0, fmt.Errorf("use HH:MM")
+	}
+	return int(value[0]-'0')*10 + int(value[1]-'0'), nil
+}
+
+// OutboxRetry is the validated retry budget. Callers that did not pass through
+// validation still receive the defaults.
+func (c *Config) OutboxRetry() (attempts int, base, maxDelay time.Duration) {
+	attempts = DefaultOutboxMaxAttempts
+	base = 500 * time.Millisecond
+	maxDelay = 8 * time.Second
+	if c == nil {
+		return attempts, base, maxDelay
+	}
+	if c.Outbox.MaxAttempts > 0 {
+		attempts = c.Outbox.MaxAttempts
+	}
+	if parsed, err := time.ParseDuration(c.Outbox.BaseDelay); err == nil && parsed > 0 {
+		base = parsed
+	}
+	if parsed, err := time.ParseDuration(c.Outbox.MaxDelay); err == nil && parsed > 0 {
+		maxDelay = parsed
+	}
+	if maxDelay < base {
+		maxDelay = base
+	}
+	return attempts, base, maxDelay
 }
 
 func (c *Config) validateRuntimes(ps *problems) {

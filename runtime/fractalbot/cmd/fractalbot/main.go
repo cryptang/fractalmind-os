@@ -30,6 +30,22 @@ import (
 
 var messageSendFn = sendMessageViaGatewayAPI
 var messageSendWithReceiverFn = sendMessageWithReceiverViaGatewayAPI
+var messageSendExtrasFn = sendMessageExtrasViaGatewayAPI
+
+// messageExtras opts one CLI or MCP send into the durable outbox.
+type messageExtras struct {
+	Async        bool
+	DeliveryMode string
+	DedupeKey    string
+	Urgent       bool
+}
+
+type messageSendOutcome struct {
+	Status  string
+	ID      string
+	Deduped bool
+}
+
 var fileDownloadFn = downloadFileViaHTTP
 var heartbeatCronSetFn = setHeartbeatCronViaGatewayAPI
 var heartbeatCronResetFn = resetHeartbeatCronViaGatewayAPI
@@ -509,6 +525,9 @@ func runMessageCommand(ctx context.Context, cfg *configv2.Config, args []string,
 	threadTS := sendFS.String("thread-ts", "", "optional Slack thread timestamp for threaded reply")
 	receiverID := sendFS.String("receiver-id", "", "receiving bot identity for multi-instance Feishu replies")
 	agentName := sendFS.String("agent", "", "sending agent; on a shared channel its name prefixes the message")
+	asyncSend := sendFS.Bool("async", false, "queue on the durable outbox instead of sending immediately")
+	dedupeKey := sendFS.String("dedupe-key", "", "idempotency key; the same key is not delivered twice")
+	urgent := sendFS.Bool("urgent", false, "deliver during quiet hours (outbox only)")
 	var imagePaths stringSliceFlag
 	sendFS.Var(&imagePaths, "image", "local image path to attach (repeatable; issue #374)")
 
@@ -544,8 +563,45 @@ func runMessageCommand(ctx context.Context, cfg *configv2.Config, args []string,
 	threadTSValue := strings.TrimSpace(*threadTS)
 	receiverIDValue := strings.TrimSpace(*receiverID)
 
-	var err error
 	agentValue := strings.TrimSpace(*agentName)
+	extras := messageExtras{
+		Async:     *asyncSend,
+		DedupeKey: strings.TrimSpace(*dedupeKey),
+		Urgent:    *urgent,
+	}
+	if extras.DedupeKey != "" {
+		extras.Async = true
+	}
+	if cfg != nil && strings.EqualFold(cfg.DeliveryMode, configv2.DeliveryOutbox) {
+		extras.Async = true
+	}
+	var err error
+	if extras.Async {
+		outcome, sendErr := messageSendExtrasFn(ctx, cfg, channelName, toValue, messageText, threadTSValue, imageValues, receiverIDValue, agentValue, extras)
+		err = sendErr
+		if err != nil {
+			logger.Printf("failed to send message: %v", err)
+			return 1
+		}
+		switch outcome.Status {
+		case "queued":
+			if outcome.Deduped {
+				fmt.Fprintf(out, "✅ Message already queued via %s to %s (id %s)\n", channelName, toValue, outcome.ID)
+			} else {
+				fmt.Fprintf(out, "✅ Message queued via %s to %s (id %s)\n", channelName, toValue, outcome.ID)
+			}
+		case "dead":
+			logger.Printf("failed to send message: %s", outcome.Status)
+			return 1
+		default:
+			if outcome.Deduped {
+				fmt.Fprintf(out, "✅ Message already delivered via %s to %s (id %s)\n", channelName, toValue, outcome.ID)
+			} else {
+				fmt.Fprintf(out, "✅ Message sent via %s to %s\n", channelName, toValue)
+			}
+		}
+		return 0
+	}
 	if receiverIDValue != "" || agentValue != "" {
 		err = messageSendWithReceiverFn(ctx, cfg, channelName, toValue, messageText, threadTSValue, imageValues, receiverIDValue, agentValue)
 	} else {
@@ -612,38 +668,89 @@ func sendMessageViaGatewayAPI(ctx context.Context, cfg *configv2.Config, channel
 }
 
 func sendMessageWithReceiverViaGatewayAPI(ctx context.Context, cfg *configv2.Config, channel string, to string, text string, threadTS string, images []string, receiverID, agent string) error {
+	outcome, err := postGatewayMessage(ctx, cfg, channel, to, text, threadTS, images, receiverID, agent, messageExtras{})
+	if err != nil {
+		return err
+	}
+	if outcome.Status == "error" || (outcome.HTTPStatus != 0 && outcome.HTTPStatus != http.StatusOK) {
+		message := outcome.Error
+		if message == "" {
+			message = outcome.Status
+		}
+		return fmt.Errorf("gateway API error (%d): %s", outcome.HTTPStatus, message)
+	}
+	return nil
+}
+
+func sendMessageExtrasViaGatewayAPI(ctx context.Context, cfg *configv2.Config, channel string, to string, text string, threadTS string, images []string, receiverID, agent string, extras messageExtras) (messageSendOutcome, error) {
+	if extras.Async && extras.DeliveryMode == "" {
+		extras.DeliveryMode = configv2.DeliveryOutbox
+	}
+	outcome, err := postGatewayMessage(ctx, cfg, channel, to, text, threadTS, images, receiverID, agent, extras)
+	if err != nil {
+		return messageSendOutcome{}, err
+	}
+	if outcome.HTTPStatus != http.StatusOK && outcome.HTTPStatus != http.StatusAccepted {
+		message := outcome.Error
+		if message == "" {
+			message = outcome.Status
+		}
+		return messageSendOutcome{}, fmt.Errorf("gateway API error (%d): %s", outcome.HTTPStatus, message)
+	}
+	return messageSendOutcome{Status: outcome.Status, ID: outcome.ID, Deduped: outcome.Deduped}, nil
+}
+
+type gatewayPostOutcome struct {
+	Status     string
+	ID         string
+	Deduped    bool
+	Error      string
+	HTTPStatus int
+}
+
+func postGatewayMessage(ctx context.Context, cfg *configv2.Config, channel string, to string, text string, threadTS string, images []string, receiverID, agent string, extras messageExtras) (gatewayPostOutcome, error) {
 	type requestPayload struct {
-		Channel    string   `json:"channel"`
-		To         string   `json:"to"`
-		Text       string   `json:"text"`
-		ThreadTS   string   `json:"thread_ts,omitempty"`
-		Images     []string `json:"images,omitempty"`
-		ReceiverID string   `json:"receiver_id,omitempty"`
-		Agent      string   `json:"agent,omitempty"`
+		Channel      string   `json:"channel"`
+		To           string   `json:"to"`
+		Text         string   `json:"text"`
+		ThreadTS     string   `json:"thread_ts,omitempty"`
+		Images       []string `json:"images,omitempty"`
+		ReceiverID   string   `json:"receiver_id,omitempty"`
+		Agent        string   `json:"agent,omitempty"`
+		Async        bool     `json:"async,omitempty"`
+		DeliveryMode string   `json:"delivery_mode,omitempty"`
+		DedupeKey    string   `json:"dedupe_key,omitempty"`
+		Urgent       bool     `json:"urgent,omitempty"`
 	}
 
 	type responsePayload struct {
-		Status string `json:"status"`
-		Error  string `json:"error"`
+		Status  string `json:"status"`
+		ID      string `json:"id"`
+		Deduped bool   `json:"deduped"`
+		Error   string `json:"error"`
 	}
 
 	requestBody, err := json.Marshal(requestPayload{
-		Channel:    channel,
-		To:         to,
-		Text:       text,
-		ThreadTS:   threadTS,
-		Images:     images,
-		ReceiverID: receiverID,
-		Agent:      agent,
+		Channel:      channel,
+		To:           to,
+		Text:         text,
+		ThreadTS:     threadTS,
+		Images:       images,
+		ReceiverID:   receiverID,
+		Agent:        agent,
+		Async:        extras.Async,
+		DeliveryMode: extras.DeliveryMode,
+		DedupeKey:    extras.DedupeKey,
+		Urgent:       extras.Urgent,
 	})
 	if err != nil {
-		return fmt.Errorf("marshal request: %w", err)
+		return gatewayPostOutcome{}, fmt.Errorf("marshal request: %w", err)
 	}
 
 	endpoint := gatewaySendEndpoint(cfg)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(requestBody))
 	if err != nil {
-		return fmt.Errorf("create request: %w", err)
+		return gatewayPostOutcome{}, fmt.Errorf("create request: %w", err)
 	}
 	request.Header.Set("Content-Type", "application/json")
 
@@ -654,24 +761,29 @@ func sendMessageWithReceiverViaGatewayAPI(ctx context.Context, cfg *configv2.Con
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return fmt.Errorf("request %s failed: %w", endpoint, err)
+		return gatewayPostOutcome{}, fmt.Errorf("request %s failed: %w", endpoint, err)
 	}
 	defer response.Body.Close()
 
-	if response.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(response.Body, 64*1024))
-		message := strings.TrimSpace(string(body))
-		var parsed responsePayload
-		if len(body) > 0 && json.Unmarshal(body, &parsed) == nil && strings.TrimSpace(parsed.Error) != "" {
-			message = parsed.Error
-		}
-		if message == "" {
-			message = http.StatusText(response.StatusCode)
-		}
-		return fmt.Errorf("gateway API error (%d): %s", response.StatusCode, message)
+	body, _ := io.ReadAll(io.LimitReader(response.Body, 64*1024))
+	var parsed responsePayload
+	if len(body) > 0 {
+		_ = json.Unmarshal(body, &parsed)
 	}
-
-	return nil
+	outcome := gatewayPostOutcome{
+		Status:     parsed.Status,
+		ID:         parsed.ID,
+		Deduped:    parsed.Deduped,
+		Error:      strings.TrimSpace(parsed.Error),
+		HTTPStatus: response.StatusCode,
+	}
+	if outcome.Error == "" && response.StatusCode != http.StatusOK && response.StatusCode != http.StatusAccepted {
+		outcome.Error = strings.TrimSpace(string(body))
+		if outcome.Error == "" {
+			outcome.Error = http.StatusText(response.StatusCode)
+		}
+	}
+	return outcome, nil
 }
 
 func gatewaySendEndpoint(cfg *configv2.Config) string {
