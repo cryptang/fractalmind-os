@@ -35,6 +35,7 @@ type Envelope struct {
 	Channel       string       `json:"channel"`
 	ChatID        string       `json:"chat_id,omitempty"`
 	ThreadTS      string       `json:"thread_ts,omitempty"`
+	ThreadID      string       `json:"thread_id,omitempty"`
 	UserID        string       `json:"user_id,omitempty"`
 	Username      string       `json:"username,omitempty"`
 	SelectedAgent string       `json:"selected_agent"`
@@ -173,21 +174,31 @@ func (o BatchOptions) normalized() BatchOptions {
 type dedupeState struct {
 	Version int      `json:"version"`
 	Keys    []string `json:"keys"`
+	Evicted bool     `json:"evicted,omitempty"`
 }
 
-// dedupeIndex is a bounded, persistent hot index. done/ remains the durable
-// source of truth: an index miss falls back to its archived envelopes.
+// dedupeIndex is a bounded, persistent hot index. The first open without an
+// index preheats it from done/. Once entries have been evicted, done/ remains
+// the durable fallback for an index miss; before then misses are O(1).
 type dedupeIndex struct {
-	inbox string
-	keys  map[string]struct{}
-	order []string
+	inbox   string
+	keys    map[string]struct{}
+	order   []string
+	evicted bool
+	readDir func(string) ([]os.DirEntry, error)
 }
 
 func loadDedupeIndex(inbox string) (*dedupeIndex, error) {
-	index := &dedupeIndex{inbox: inbox, keys: map[string]struct{}{}}
+	index := &dedupeIndex{inbox: inbox, keys: map[string]struct{}{}, readDir: os.ReadDir}
 	path := filepath.Join(inbox, relayDedupeFile)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
+		if err := index.preheatFromDone(); err != nil {
+			return nil, err
+		}
+		if err := index.persist(); err != nil {
+			return nil, err
+		}
 		return index, nil
 	}
 	if err != nil {
@@ -203,6 +214,7 @@ func loadDedupeIndex(inbox string) (*dedupeIndex, error) {
 	for _, key := range state.Keys {
 		index.add(strings.TrimSpace(key))
 	}
+	index.evicted = state.Evicted || index.evicted
 	return index, nil
 }
 
@@ -218,6 +230,7 @@ func (d *dedupeIndex) add(key string) bool {
 	for len(d.order) > maxDedupeEntries {
 		delete(d.keys, d.order[0])
 		d.order = d.order[1:]
+		d.evicted = true
 	}
 	return true
 }
@@ -241,9 +254,14 @@ func (d *dedupeIndex) remember(envelopes ...Envelope) error {
 	if !changed {
 		return nil
 	}
+	return d.persist()
+}
+
+func (d *dedupeIndex) persist() error {
 	return writeRelayJSON(d.inbox, relayDedupeFile, dedupeState{
 		Version: dedupeIndexVersion,
 		Keys:    d.order,
+		Evicted: d.evicted,
 	})
 }
 
@@ -252,8 +270,8 @@ func envelopeDedupeKeys(env Envelope) []string {
 	if id := strings.TrimSpace(env.ID); id != "" {
 		keys = append(keys, "envelope:"+id)
 	}
-	if id := strings.TrimSpace(env.MessageID); id != "" {
-		keys = append(keys, "message:"+strings.TrimSpace(env.Channel)+":"+id)
+	if id, chatID := strings.TrimSpace(env.MessageID), strings.TrimSpace(env.ChatID); id != "" && chatID != "" {
+		keys = append(keys, "message:"+strings.TrimSpace(env.Channel)+":"+chatID+":"+id)
 	}
 	return keys
 }
@@ -262,6 +280,33 @@ func (d *dedupeIndex) delivered(env Envelope) (bool, error) {
 	if d.has(env) {
 		return true, nil
 	}
+	if !d.evicted {
+		return false, nil
+	}
+	return d.scanDone(env)
+}
+
+func (d *dedupeIndex) preheatFromDone() error {
+	entries, err := d.readDir(filepath.Join(d.inbox, relayDoneDir))
+	if err != nil {
+		return fmt.Errorf("read delivered envelopes: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		archived, _, err := ReadInboxFile(filepath.Join(d.inbox, relayDoneDir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		for _, key := range envelopeDedupeKeys(archived) {
+			d.add(key)
+		}
+	}
+	return nil
+}
+
+func (d *dedupeIndex) scanDone(env Envelope) (bool, error) {
 	want := map[string]struct{}{}
 	for _, key := range envelopeDedupeKeys(env) {
 		want[key] = struct{}{}
@@ -269,7 +314,7 @@ func (d *dedupeIndex) delivered(env Envelope) (bool, error) {
 	if len(want) == 0 {
 		return false, nil
 	}
-	entries, err := os.ReadDir(filepath.Join(d.inbox, relayDoneDir))
+	entries, err := d.readDir(filepath.Join(d.inbox, relayDoneDir))
 	if err != nil {
 		return false, fmt.Errorf("read delivered envelopes: %w", err)
 	}
@@ -304,6 +349,10 @@ func writeRelayJSON(dir, name string, value any) error {
 	enc := json.NewEncoder(tmp)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(value); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -397,7 +446,7 @@ func drainInboxWithOptions(inbox string, options BatchOptions, deliver func(prom
 	if err != nil {
 		return 0, err
 	}
-	n, err := recoverCommittedBatches(inbox, deduper)
+	n, err := recoverCommittedBatches(inbox, deduper, logf)
 	if err != nil {
 		return n, err
 	}
@@ -521,7 +570,14 @@ func inboxBatchKey(env Envelope) string {
 	if channel == "" || chatID == "" || channel == "schedule" {
 		return ""
 	}
-	return strings.Join([]string{strings.TrimSpace(env.SelectedAgent), channel, chatID, strings.TrimSpace(env.ThreadTS)}, "\x00")
+	return strings.Join([]string{strings.TrimSpace(env.SelectedAgent), channel, chatID, envelopeThreadKey(env)}, "\x00")
+}
+
+func envelopeThreadKey(env Envelope) string {
+	if threadTS := strings.TrimSpace(env.ThreadTS); threadTS != "" {
+		return threadTS
+	}
+	return strings.TrimSpace(env.ThreadID)
 }
 
 func envelopeTime(env Envelope) (time.Time, bool) {
@@ -602,7 +658,7 @@ func flattenBatch(batch []*queuedEnvelope) []*queuedEnvelope {
 	return files
 }
 
-func recoverCommittedBatches(inbox string, deduper *dedupeIndex) (int, error) {
+func recoverCommittedBatches(inbox string, deduper *dedupeIndex, logf func(string, ...any)) (int, error) {
 	done := filepath.Join(inbox, relayDoneDir)
 	entries, err := os.ReadDir(done)
 	if err != nil {
@@ -633,6 +689,10 @@ func recoverCommittedBatches(inbox string, deduper *dedupeIndex) (int, error) {
 				return n, err
 			}
 			if err := os.Rename(filepath.Join(inbox, file.QueueName), destination); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					logf("relay recovered batch receipt %s with missing queue file %s", entry.Name(), file.QueueName)
+					continue
+				}
 				return n, fmt.Errorf("recover delivered batch: %w", err)
 			}
 			n++

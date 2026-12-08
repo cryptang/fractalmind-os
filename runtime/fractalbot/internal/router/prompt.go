@@ -20,6 +20,7 @@ func inboundEnvelope(agent string, data map[string]interface{}) localruntime.Env
 		Channel:       value(data, "channel"),
 		ChatID:        value(data, "chat_id"),
 		ThreadTS:      value(data, "thread_ts"),
+		ThreadID:      value(data, "thread_id"),
 		UserID:        firstValue(data, "user_id", "open_id"),
 		Username:      value(data, "username"),
 		SelectedAgent: agent,
@@ -56,7 +57,7 @@ func buildInboundPrompt(runtimeName, ref, agent, selectedBy string, shared bool,
 	line("selected_by", selectedBy)
 	line("envelope_id", env.ID)
 	line("thread_ts", env.ThreadTS)
-	line("thread_id", value(data, "thread_id"))
+	line("thread_id", env.ThreadID)
 	line("message_id", value(data, "message_id"))
 	line("timestamp", value(data, "timestamp"))
 	line("body_mode", env.BodyMode)
@@ -72,7 +73,7 @@ func buildInboundPrompt(runtimeName, ref, agent, selectedBy string, shared bool,
 		sb.WriteString("- For Feishu replies, include `--receiver-id` with the receiver_id above so the receiving bot identity sends it.\n")
 	}
 	sb.WriteString("- If channel=telegram and recipient is omitted, default to the current chat_id.\n")
-	sb.WriteString("- If thread_ts is present, reply in the same thread using `--thread-ts`.\n")
+	sb.WriteString("- If thread_ts or thread_id is present, reply in the same conversation thread using `--thread-ts`.\n")
 	if env.BodyMode == channels.BodyModeFilePointer && env.BodyFile != "" {
 		sb.WriteString("- body_mode=file_pointer: read the message body from body_file. Do not re-wrap it into another file.\n")
 	}
