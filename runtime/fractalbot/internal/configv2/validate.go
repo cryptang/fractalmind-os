@@ -141,6 +141,12 @@ func (c *Config) validateRuntimes(ps *problems) {
 	if r.ClaudeDesktop.DeliveryTimeoutSeconds < 0 || r.CodexApp.DeliveryTimeoutSeconds < 0 || r.DeepSeekHarness.DeliveryTimeoutSeconds < 0 || r.DeepSeekHarness.CompletionTimeoutSeconds < 0 || r.Antigravity.DeliveryTimeoutSeconds < 0 || r.GeminiApp.DeliveryTimeoutSeconds < 0 || r.AgentManager.AssignTimeoutSeconds < 0 {
 		ps.add("runtimes: timeouts must not be negative")
 	}
+	if r.Inbox.BatchWindowMs != nil && *r.Inbox.BatchWindowMs < 0 {
+		ps.add("runtimes.inbox.batchWindowMs: must not be negative")
+	}
+	if r.Inbox.MaxBatchSize < 0 {
+		ps.add("runtimes.inbox.maxBatchSize: must not be negative")
+	}
 	if script := r.AgentManager.Script; strings.Contains(script, "..") {
 		ps.add("runtimes.agentManager.script: must not contain ..")
 	}

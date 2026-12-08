@@ -36,8 +36,10 @@ channels:
   # discord:
   #   main: {token: secret:discord}
 
-# Only needed when `codex` is not on the gateway's PATH.
+# Only needed when changing a runtime default. Durable Inbox batching defaults
+# to a 250ms window and eight messages; set batchWindowMs: 0 to disable it.
 # runtimes:
+#   inbox: {batchWindowMs: 250, maxBatchSize: 8}
 #   codexApp: {codex: ~/.local/bin/codex}
 #   # Preferred: the DSH FractalBot bridge plugin owns this private Unix socket.
 #   # It queues a followup behind an active turn; no debugging port is needed.

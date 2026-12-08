@@ -514,3 +514,42 @@ agents:
 		t.Fatalf("negative timeout: %v", err)
 	}
 }
+
+func TestInboxBatchingRuntimeConfig(t *testing.T) {
+	f := newFixture(t, "darwin")
+	raw := `version: 2
+runtimes:
+  inbox:
+    batchWindowMs: 125
+    maxBatchSize: 4
+agents:
+  xiaoyi:
+    workspace: ~/xiaoyi-clawd
+    runtime: claudeDesktop
+`
+	cfg, err := Parse([]byte(raw), f.platform)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Runtimes.Inbox.BatchWindowMs == nil || *cfg.Runtimes.Inbox.BatchWindowMs != 125 || cfg.Runtimes.Inbox.MaxBatchSize != 4 {
+		t.Fatalf("inbox batching config: %+v", cfg.Runtimes.Inbox)
+	}
+
+	disabled := strings.Replace(raw, "batchWindowMs: 125", "batchWindowMs: 0", 1)
+	cfg, err = Parse([]byte(disabled), f.platform)
+	if err != nil || cfg.Runtimes.Inbox.BatchWindowMs == nil || *cfg.Runtimes.Inbox.BatchWindowMs != 0 {
+		t.Fatalf("disabled inbox batching: cfg=%+v err=%v", cfg.Runtimes.Inbox, err)
+	}
+
+	for _, field := range []string{"batchWindowMs: -1", "maxBatchSize: -1"} {
+		invalid := raw
+		if strings.HasPrefix(field, "batchWindow") {
+			invalid = strings.Replace(invalid, "batchWindowMs: 125", field, 1)
+		} else {
+			invalid = strings.Replace(invalid, "maxBatchSize: 4", field, 1)
+		}
+		if _, err := Parse([]byte(invalid), f.platform); err == nil || !strings.Contains(err.Error(), "must not be negative") {
+			t.Fatalf("invalid %s: %v", field, err)
+		}
+	}
+}

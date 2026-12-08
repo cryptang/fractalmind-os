@@ -248,6 +248,7 @@ func startEmbeddedGeminiAppRelays(ctx context.Context, cfg *configv2.Config, log
 				Session:         agent.Session,
 				BundleID:        cfg.Runtimes.GeminiApp.BundleID,
 				DeliveryTimeout: time.Duration(cfg.Runtimes.GeminiApp.DeliveryTimeoutSeconds) * time.Second,
+				Batch:           relayBatchOptions(cfg),
 				Logf:            logger.Printf,
 			})
 			if err != nil && !errors.Is(err, context.Canceled) {
@@ -307,6 +308,7 @@ func runRelayCommand(ctx context.Context, cfg *configv2.Config, args []string, o
 			SocketPath:   os.Getenv("CLAUDE_CODE_MESSAGING_SOCKET"),
 			Token:        os.Getenv("CLAUDE_CODE_MESSAGING_TOKEN"),
 			PollInterval: *pollInterval,
+			Batch:        relayBatchOptions(cfg),
 			Once:         *once,
 			Logf:         logger.Printf,
 		}
@@ -318,6 +320,7 @@ func runRelayCommand(ctx context.Context, cfg *configv2.Config, args []string, o
 			AgentAPI:        cfg.Runtimes.Antigravity.AgentAPI,
 			DeliveryTimeout: time.Duration(cfg.Runtimes.Antigravity.DeliveryTimeoutSeconds) * time.Second,
 			PollInterval:    *pollInterval,
+			Batch:           relayBatchOptions(cfg),
 			Once:            *once,
 			Logf:            logger.Printf,
 		}
@@ -329,6 +332,7 @@ func runRelayCommand(ctx context.Context, cfg *configv2.Config, args []string, o
 			BundleID:        cfg.Runtimes.GeminiApp.BundleID,
 			DeliveryTimeout: time.Duration(cfg.Runtimes.GeminiApp.DeliveryTimeoutSeconds) * time.Second,
 			PollInterval:    *pollInterval,
+			Batch:           relayBatchOptions(cfg),
 			Once:            *once,
 			Logf:            logger.Printf,
 		}
@@ -343,6 +347,20 @@ func runRelayCommand(ctx context.Context, cfg *configv2.Config, args []string, o
 		return 1
 	}
 	return 0
+}
+
+func relayBatchOptions(cfg *configv2.Config) localruntime.BatchOptions {
+	runtime := cfg.Runtimes.Inbox
+	opts := localruntime.BatchOptions{MaxBatchSize: runtime.MaxBatchSize}
+	if runtime.BatchWindowMs == nil {
+		return opts
+	}
+	if *runtime.BatchWindowMs == 0 {
+		opts.Disabled = true
+		return opts
+	}
+	opts.BatchWindow = time.Duration(*runtime.BatchWindowMs) * time.Millisecond
+	return opts
 }
 
 func isRelayRuntime(rt string) bool {

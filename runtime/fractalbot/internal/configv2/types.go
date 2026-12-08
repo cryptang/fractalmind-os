@@ -187,12 +187,21 @@ type Demail struct {
 // Runtimes tunes how each runtime delivers. A runtime is used when an agent
 // names it; this section only changes defaults.
 type Runtimes struct {
+	Inbox           InboxRuntime           `yaml:"inbox,omitempty"`
 	ClaudeDesktop   ClaudeDesktopRuntime   `yaml:"claudeDesktop,omitempty"`
 	CodexApp        CodexAppRuntime        `yaml:"codexApp,omitempty"`
 	DeepSeekHarness DeepSeekHarnessRuntime `yaml:"deepseekHarness,omitempty"`
 	Antigravity     AntigravityRuntime     `yaml:"antigravity,omitempty"`
 	GeminiApp       GeminiAppRuntime       `yaml:"geminiApp,omitempty"`
 	AgentManager    AgentManagerRuntime    `yaml:"agentManager,omitempty"`
+}
+
+// InboxRuntime controls batching for every Durable Inbox relay. Omit both
+// fields for the small default batch window. Set batchWindowMs: 0 to disable
+// batching without changing the durable queue or deduplication behavior.
+type InboxRuntime struct {
+	BatchWindowMs *int `yaml:"batchWindowMs,omitempty"`
+	MaxBatchSize  int  `yaml:"maxBatchSize,omitempty"`
 }
 
 // ClaudeDesktopRuntime delivers through the agent's inbox, which the relay in

@@ -58,6 +58,7 @@ type AntigravityRelayOptions struct {
 	// DeliveryTimeout bounds one `agentapi send-message` call; default 30s.
 	DeliveryTimeout time.Duration
 	PollInterval    time.Duration
+	Batch           BatchOptions
 	// Once processes what is queued and returns.
 	Once bool
 	Logf func(string, ...any)
@@ -104,7 +105,7 @@ func RunAntigravityRelay(ctx context.Context, opts AntigravityRelayOptions) erro
 		return sendToAntigravity(ctx, agentapi, session, prompt, timeout)
 	}
 	for {
-		n, err := drainInbox(inbox, deliver, logf)
+		n, err := drainInboxWithOptions(inbox, opts.Batch, deliver, logf)
 		if err != nil {
 			if opts.Once {
 				return err
