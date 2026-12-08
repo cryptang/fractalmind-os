@@ -389,12 +389,12 @@ func (r *Router) deliver(ctx context.Context, agent string, req localruntime.Req
 	return adapter.Deliver(ctx, r.Target(agent), req)
 }
 
-// EnqueueDurable delivers a gateway-originated event through the agent's
+// DeliverDurable delivers a gateway-originated event through the agent's
 // configured runtime. It is the common path for events that have no inbound
 // chat message (such as a human approval result), so those events retain the
 // runtime's normal durable-queue and delivery semantics instead of assuming
 // every runtime consumes an inbox directory.
-func (r *Router) EnqueueDurable(ctx context.Context, agent, source string, req localruntime.Request) localruntime.Result {
+func (r *Router) DeliverDurable(ctx context.Context, agent, source string, req localruntime.Request) localruntime.Result {
 	if r == nil {
 		return localruntime.Result{Status: localruntime.Failed, Err: errors.New("router is unavailable")}
 	}

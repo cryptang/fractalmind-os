@@ -212,7 +212,7 @@ func (s *approvalService) ensureResultEvent(ctx context.Context, a approvals.App
 		Text:          string(data),
 	}
 	prompt := "# FractalBot approval result\n\n" + string(data) + "\n\nThe gateway only recorded this human decision. Decide any follow-up action in the agent."
-	res := s.router.EnqueueDurable(ctx, a.Agent, "approval", localruntime.Request{Envelope: env, Prompt: prompt})
+	res := s.router.DeliverDurable(ctx, a.Agent, "approval", localruntime.Request{Envelope: env, Prompt: prompt})
 	if res.Status == localruntime.Failed {
 		return fmt.Errorf("route approval result event: %w", res.Err)
 	}
