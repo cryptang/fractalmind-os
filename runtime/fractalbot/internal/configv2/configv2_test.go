@@ -110,8 +110,9 @@ func TestParseLocalConfig(t *testing.T) {
 	}
 	paths := cfg.Paths()
 	if paths.Inbox("xiaoyi-desktop") != filepath.Join(f.home, ".fractalbot", "inbox", "xiaoyi-desktop") ||
-		paths.ChannelState("feishu", "xiaoyi") != filepath.Join(f.home, ".fractalbot", "state", "channels", "feishu-xiaoyi.json") {
-		t.Fatalf("derived paths: %s %s", paths.Inbox("xiaoyi-desktop"), paths.ChannelState("feishu", "xiaoyi"))
+		paths.ChannelState("feishu", "xiaoyi") != filepath.Join(f.home, ".fractalbot", "state", "channels", "feishu-xiaoyi.json") ||
+		paths.Timers() != filepath.Join(f.home, ".fractalbot", "timers") {
+		t.Fatalf("derived paths: %s %s %s", paths.Inbox("xiaoyi-desktop"), paths.ChannelState("feishu", "xiaoyi"), paths.Timers())
 	}
 }
 

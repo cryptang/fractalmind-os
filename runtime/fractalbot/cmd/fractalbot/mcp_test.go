@@ -98,15 +98,15 @@ func TestRunMCPStdioLifecycleAndTools(t *testing.T) {
 
 	// id=3: tools/list includes both tools with truthful MCP annotations.
 	tools := resps[2]["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 2 {
-		t.Fatalf("expected 2 tools, got %d", len(tools))
+	if len(tools) != 5 {
+		t.Fatalf("expected 5 tools, got %d", len(tools))
 	}
 	sendTool := tools[0].(map[string]any)
 	sendAnn := sendTool["annotations"].(map[string]any)
 	if sendAnn["destructiveHint"] != true || sendAnn["readOnlyHint"] != false {
 		t.Fatalf("unexpected send annotations: %#v", sendAnn)
 	}
-	healthTool := tools[1].(map[string]any)
+	healthTool := tools[4].(map[string]any)
 	healthAnn := healthTool["annotations"].(map[string]any)
 	if healthAnn["readOnlyHint"] != true || healthAnn["destructiveHint"] != false {
 		t.Fatalf("unexpected health annotations: %#v", healthAnn)

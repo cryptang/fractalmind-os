@@ -18,6 +18,7 @@ import (
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/bus"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/channels"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/configv2"
+	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/followup"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/heartbeat"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/router"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/secrets"
@@ -36,6 +37,7 @@ type Server struct {
 	router       *router.Router
 	messageBus   *bus.MessageBus
 	heartbeat    *heartbeat.Scheduler
+	followups    *followup.Scheduler
 	redactor     *secrets.Redactor
 	startTime    time.Time
 }
@@ -67,6 +69,14 @@ func NewServer(cfg *configv2.Config, opts Options) (*Server, error) {
 	messageBus := bus.New(rt, channelManager, 64, 64)
 	messageBus.Start()
 	channelManager.SetHandler(messageBus)
+	timers, err := followup.Open(cfg.Paths().Timers())
+	if err != nil {
+		messageBus.Close()
+		return nil, fmt.Errorf("initialize follow-ups: %w", err)
+	}
+	followups := followup.NewScheduler(timers, time.Second, func(ctx context.Context, timer followup.Timer) error {
+		return rt.EnqueueDurable(ctx, timer.Agent, timer.ID, timer.DueAt, timer.Prompt)
+	})
 	return &Server{
 		config: cfg,
 		upgrader: websocket.Upgrader{
@@ -79,6 +89,7 @@ func NewServer(cfg *configv2.Config, opts Options) (*Server, error) {
 		router:     rt,
 		messageBus: messageBus,
 		heartbeat:  scheduler,
+		followups:  followups,
 		redactor:   opts.Redactor,
 	}, nil
 }
@@ -132,6 +143,7 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/api/v1/message/send", s.handleMessageSend)
 	mux.HandleFunc("/api/v1/heartbeat/jobs/", s.handleHeartbeatJob)
+	mux.HandleFunc("/api/v1/followups", s.handleFollowups)
 	if s.startTime.IsZero() {
 		s.startTime = time.Now()
 	}
@@ -142,15 +154,25 @@ func (s *Server) Start(ctx context.Context) error {
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	listener, err := net.Listen("tcp", s.httpServer.Addr)
+	if err != nil {
+		return fmt.Errorf("bind HTTP listener: %w", err)
+	}
 	if err := s.channels.Start(ctx); err != nil {
+		_ = listener.Close()
 		return fmt.Errorf("failed to start channels: %w", err)
 	}
 	if err := s.heartbeat.Start(ctx); err != nil {
+		_ = listener.Close()
 		return fmt.Errorf("failed to start schedules: %w", err)
+	}
+	if err := s.followups.Start(ctx); err != nil {
+		_ = listener.Close()
+		return fmt.Errorf("failed to start follow-ups: %w", err)
 	}
 	go func() {
 		log.Printf("🌐 HTTP server listening on %s", s.httpServer.Addr)
-		if err := s.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := s.httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
 			log.Printf("HTTP server error: %v", err)
 		}
 	}()
@@ -162,6 +184,14 @@ func (s *Server) Start(ctx context.Context) error {
 func (s *Server) Stop() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if s.followups != nil {
+		if err := s.followups.Stop(ctx); err != nil {
+			return fmt.Errorf("failed to stop follow-ups: %w", err)
+		}
+		if err := s.followups.Close(); err != nil {
+			return fmt.Errorf("failed to close follow-up store: %w", err)
+		}
+	}
 	if err := s.heartbeat.Stop(ctx); err != nil {
 		return fmt.Errorf("failed to stop schedules: %w", err)
 	}
