@@ -63,7 +63,12 @@ type inboxFile struct {
 
 // inboxFileName names an envelope file. Requests with a coalesce key share one
 // name, so a newer wakeup replaces one still waiting instead of piling up.
-func inboxFileName(env Envelope) string {
+func inboxFileName(env Envelope) string { return InboxFileName(env) }
+
+// InboxFileName returns the committed filename for an envelope. A caller that
+// uses CoalesceKey can use this to recover a prior atomic enqueue without
+// producing a duplicate event after a process restart.
+func InboxFileName(env Envelope) string {
 	if key := strings.TrimSpace(env.CoalesceKey); key != "" {
 		digest := sha256.Sum256([]byte(key))
 		return fmt.Sprintf("heartbeat-%x.json", digest[:12])

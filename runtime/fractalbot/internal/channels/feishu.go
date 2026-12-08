@@ -14,6 +14,7 @@ import (
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	"github.com/larksuite/oapi-sdk-go/v3/ws"
 
@@ -49,11 +50,14 @@ type FeishuBot struct {
 	apiClient *lark.Client
 	wsClient  *ws.Client
 
-	startFn       func(ctx context.Context) error
-	stopFn        func() error
-	sendMessageFn func(ctx context.Context, receiveIDType, receiveID, text string) error
-	uploadImageFn func(ctx context.Context, imagePath string) (string, error)
-	sendImageFn   func(ctx context.Context, receiveIDType, receiveID, imageKey string) error
+	startFn              func(ctx context.Context) error
+	stopFn               func() error
+	sendMessageFn        func(ctx context.Context, receiveIDType, receiveID, text string) error
+	uploadImageFn        func(ctx context.Context, imagePath string) (string, error)
+	sendImageFn          func(ctx context.Context, receiveIDType, receiveID, imageKey string) error
+	sendApprovalCardFn   func(ctx context.Context, receiveIDType, receiveID string, card ApprovalCard) (string, error)
+	updateApprovalCardFn func(ctx context.Context, messageID string, card ApprovalCard) error
+	approvalHandler      func(context.Context, ApprovalCallback) error
 
 	runningMu sync.RWMutex
 	running   bool
@@ -122,6 +126,12 @@ func (b *FeishuBot) Name() string {
 
 func (b *FeishuBot) SetHandler(handler IncomingMessageHandler) {
 	b.handler = handler
+}
+
+// SetApprovalCallbackHandler receives card decisions after Feishu has
+// authenticated the long-connection callback.
+func (b *FeishuBot) SetApprovalCallbackHandler(handler func(context.Context, ApprovalCallback) error) {
+	b.approvalHandler = handler
 }
 
 // ConfigureDedupe sets an optional durable file that backs inbound message-ID
@@ -274,6 +284,7 @@ func (b *FeishuBot) initClients() {
 	dispatcher.OnP2MessageReadV1(func(context.Context, *larkim.P2MessageReadV1) error {
 		return nil
 	})
+	dispatcher.OnP2CardActionTrigger(b.handleApprovalAction)
 
 	b.wsClient = ws.NewClient(
 		b.appID,
@@ -285,7 +296,125 @@ func (b *FeishuBot) initClients() {
 	b.sendMessageFn = b.sendText
 	b.uploadImageFn = b.uploadImage
 	b.sendImageFn = b.sendImage
+	b.sendApprovalCardFn = b.sendApprovalCard
+	b.updateApprovalCardFn = b.updateApprovalCard
 	b.startFn = b.startLongConnection
+}
+
+// SendApprovalCard sends a Feishu interactive card and returns its open
+// message ID so a later callback can update the displayed state.
+func (b *FeishuBot) SendApprovalCard(ctx context.Context, chatID string, card ApprovalCard) (string, error) {
+	if b.sendApprovalCardFn == nil {
+		return "", errors.New("feishu approval card sender not configured")
+	}
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" {
+		return "", errors.New("feishu receive_id is required")
+	}
+	receiveIDType := "open_id"
+	if strings.HasPrefix(chatID, "oc_") {
+		receiveIDType = "chat_id"
+	}
+	messageID, err := b.sendApprovalCardFn(ctx, receiveIDType, chatID, card)
+	if err != nil {
+		b.markError()
+		return "", err
+	}
+	b.markActivity()
+	return messageID, nil
+}
+
+// UpdateApprovalCard renders a terminal decision in the existing Feishu card.
+func (b *FeishuBot) UpdateApprovalCard(ctx context.Context, _ string, messageID string, card ApprovalCard) error {
+	if strings.TrimSpace(messageID) == "" {
+		return errors.New("feishu approval message_id is required")
+	}
+	if b.updateApprovalCardFn == nil {
+		return errors.New("feishu approval card updater not configured")
+	}
+	if err := b.updateApprovalCardFn(ctx, strings.TrimSpace(messageID), card); err != nil {
+		b.markError()
+		return err
+	}
+	b.markActivity()
+	return nil
+}
+
+func (b *FeishuBot) sendApprovalCard(ctx context.Context, receiveIDType, receiveID string, card ApprovalCard) (string, error) {
+	if b.apiClient == nil {
+		return "", errors.New("feishu api client not initialized")
+	}
+	content, err := json.Marshal(BuildFeishuApprovalCard(card))
+	if err != nil {
+		return "", fmt.Errorf("marshal approval card: %w", err)
+	}
+	resp, err := b.apiClient.Im.V1.Message.Create(ctx, larkim.NewCreateMessageReqBuilder().
+		ReceiveIdType(receiveIDType).
+		Body(larkim.NewCreateMessageReqBodyBuilder().ReceiveId(receiveID).MsgType("interactive").Content(string(content)).Build()).
+		Build())
+	if err != nil {
+		return "", err
+	}
+	if !resp.Success() {
+		return "", fmt.Errorf("feishu approval card send failed: code=%d msg=%s", resp.Code, resp.Msg)
+	}
+	if resp.Data == nil || resp.Data.MessageId == nil || strings.TrimSpace(*resp.Data.MessageId) == "" {
+		return "", errors.New("feishu approval card response has no message_id")
+	}
+	return *resp.Data.MessageId, nil
+}
+
+func (b *FeishuBot) updateApprovalCard(ctx context.Context, messageID string, card ApprovalCard) error {
+	if b.apiClient == nil {
+		return errors.New("feishu api client not initialized")
+	}
+	content, err := json.Marshal(BuildFeishuApprovalCard(card))
+	if err != nil {
+		return fmt.Errorf("marshal approval card update: %w", err)
+	}
+	resp, err := b.apiClient.Im.V1.Message.Patch(ctx, larkim.NewPatchMessageReqBuilder().
+		MessageId(messageID).
+		Body(larkim.NewPatchMessageReqBodyBuilder().Content(string(content)).Build()).
+		Build())
+	if err != nil {
+		return err
+	}
+	if !resp.Success() {
+		return fmt.Errorf("feishu approval card update failed: code=%d msg=%s", resp.Code, resp.Msg)
+	}
+	return nil
+}
+
+func (b *FeishuBot) handleApprovalAction(ctx context.Context, event *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {
+	if event == nil || event.Event == nil || event.Event.Action == nil {
+		return &callback.CardActionTriggerResponse{Toast: &callback.Toast{Type: "error", Content: "Invalid approval action"}}, nil
+	}
+	actor, userID, chatID, messageID := "", "", "", ""
+	if event.Event.Operator != nil {
+		actor = event.Event.Operator.OpenID
+		if event.Event.Operator.UserID != nil {
+			userID = *event.Event.Operator.UserID
+		}
+	}
+	if event.Event.Context != nil {
+		chatID = event.Event.Context.OpenChatID
+		messageID = event.Event.Context.OpenMessageID
+	}
+	if !b.allowlist.Allowed(actor, userID) {
+		return &callback.CardActionTriggerResponse{Toast: &callback.Toast{Type: "error", Content: "Not authorized to approve"}}, nil
+	}
+	cb, err := ParseFeishuApprovalCallback(event.Event.Action.Value, actor, chatID, messageID)
+	if err != nil {
+		return &callback.CardActionTriggerResponse{Toast: &callback.Toast{Type: "error", Content: "Invalid approval action"}}, nil
+	}
+	cb.Channel = "feishu"
+	if b.approvalHandler == nil {
+		return &callback.CardActionTriggerResponse{Toast: &callback.Toast{Type: "error", Content: "Approval service unavailable"}}, nil
+	}
+	if err := b.approvalHandler(ctx, cb); err != nil {
+		return &callback.CardActionTriggerResponse{Toast: &callback.Toast{Type: "error", Content: "Approval could not be recorded"}}, nil
+	}
+	return &callback.CardActionTriggerResponse{Toast: &callback.Toast{Type: "success", Content: "Approval recorded"}}, nil
 }
 
 func (b *FeishuBot) startLongConnection(ctx context.Context) error {

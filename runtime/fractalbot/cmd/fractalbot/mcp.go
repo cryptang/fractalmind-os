@@ -368,6 +368,28 @@ func mcpTools(nonDestructive bool) []mcpToolDef {
 				"properties": map[string]any{},
 			},
 		},
+		{
+			Name:        "fractalbot_request_approval",
+			Description: "Request a human Approve/Reject decision through Feishu or Telegram. This only records and routes the decision to the named agent; it never executes the proposed action.",
+			Annotations: &mcpToolAnnotations{
+				Title:           "Request FractalBot Approval",
+				ReadOnlyHint:    false,
+				DestructiveHint: false,
+				IdempotentHint:  false,
+				OpenWorldHint:   true,
+			},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"agent":              map[string]any{"type": "string", "description": "Configured agent to wake when the human decides."},
+					"channel":            map[string]any{"type": "string", "enum": []string{"feishu", "telegram"}, "description": "Human approval channel."},
+					"chat_id":            map[string]any{"type": "string", "description": "Target chat ID."},
+					"summary":            map[string]any{"type": "string", "description": "Concise description of the action requiring approval."},
+					"expires_in_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": 86400, "description": "Optional lifetime; defaults to 900 seconds."},
+				},
+				"required": []string{"agent", "channel", "chat_id", "summary"},
+			},
+		},
 	}
 }
 
@@ -579,6 +601,28 @@ func executeMCPTool(ctx context.Context, cfg *configv2.Config, name string, rawA
 		return mcpCallToolResult{
 			Content: []mcpTextContent{{Type: "text", Text: body}},
 		}
+
+	case "fractalbot_request_approval":
+		var args struct {
+			Agent           string `json:"agent"`
+			Channel         string `json:"channel"`
+			ChatID          string `json:"chat_id"`
+			Summary         string `json:"summary"`
+			ExpiresInSecond int64  `json:"expires_in_seconds"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return mcpToolError(fmt.Sprintf("invalid arguments: %v", err))
+		}
+		if strings.TrimSpace(args.Agent) == "" || strings.TrimSpace(args.Channel) == "" || strings.TrimSpace(args.ChatID) == "" || strings.TrimSpace(args.Summary) == "" {
+			return mcpToolError("agent, channel, chat_id and summary are required")
+		}
+		requestCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		approval, err := approvalRequestFn(requestCtx, cfg, strings.TrimSpace(args.Agent), strings.TrimSpace(args.Channel), strings.TrimSpace(args.ChatID), strings.TrimSpace(args.Summary), args.ExpiresInSecond)
+		if err != nil {
+			return mcpToolError(err.Error())
+		}
+		return mcpCallToolResult{Content: []mcpTextContent{{Type: "text", Text: fmt.Sprintf("approval %s is %s (expires %s)", approval.ApprovalID, approval.Status, approval.ExpiresAt)}}}
 
 	default:
 		return mcpToolError(fmt.Sprintf("unknown tool: %s", name))

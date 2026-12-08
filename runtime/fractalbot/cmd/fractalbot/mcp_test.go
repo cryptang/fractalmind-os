@@ -18,10 +18,12 @@ func TestRunMCPStdioLifecycleAndTools(t *testing.T) {
 	origIn, origOut := mcpStdin, mcpStdout
 	origSend := messageSendWithReceiverFn
 	origHealth := mcpHealthFn
+	origApproval := approvalRequestFn
 	t.Cleanup(func() {
 		mcpStdin, mcpStdout = origIn, origOut
 		messageSendWithReceiverFn = origSend
 		mcpHealthFn = origHealth
+		approvalRequestFn = origApproval
 	})
 
 	type sendCall struct {
@@ -96,10 +98,10 @@ func TestRunMCPStdioLifecycleAndTools(t *testing.T) {
 		t.Fatalf("unexpected protocolVersion: %#v", initResult)
 	}
 
-	// id=3: tools/list includes both tools with truthful MCP annotations.
+	// id=3: tools/list includes all tools with truthful MCP annotations.
 	tools := resps[2]["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 5 {
-		t.Fatalf("expected 5 tools, got %d", len(tools))
+	if len(tools) != 6 {
+		t.Fatalf("expected 6 tools, got %d", len(tools))
 	}
 	sendTool := tools[0].(map[string]any)
 	sendAnn := sendTool["annotations"].(map[string]any)
@@ -110,6 +112,11 @@ func TestRunMCPStdioLifecycleAndTools(t *testing.T) {
 	healthAnn := healthTool["annotations"].(map[string]any)
 	if healthAnn["readOnlyHint"] != true || healthAnn["destructiveHint"] != false {
 		t.Fatalf("unexpected health annotations: %#v", healthAnn)
+	}
+	approvalTool := tools[5].(map[string]any)
+	approvalAnn := approvalTool["annotations"].(map[string]any)
+	if approvalTool["name"] != "fractalbot_request_approval" || approvalAnn["destructiveHint"] != false || approvalAnn["readOnlyHint"] != false {
+		t.Fatalf("unexpected approval tool: %#v", approvalTool)
 	}
 
 	// id=4: successful send preserved newlines and routing metadata.
@@ -182,6 +189,23 @@ func TestMCPAsyncSendUsesOutbox(t *testing.T) {
 	}
 	if syncCalled || !got.Async || !strings.Contains(stdout.String(), "queued feishu message to oc_1 id id-1") {
 		t.Fatalf("sync=%t extras=%+v stdout=%s", syncCalled, got, stdout.String())
+	}
+}
+
+func TestMCPRequestApprovalTool(t *testing.T) {
+	orig := approvalRequestFn
+	t.Cleanup(func() { approvalRequestFn = orig })
+	var got struct {
+		agent, channel, chatID, summary string
+		expires                         int64
+	}
+	approvalRequestFn = func(_ context.Context, _ *configv2.Config, agent, channel, chatID, summary string, expires int64) (approvalCLIResult, error) {
+		got.agent, got.channel, got.chatID, got.summary, got.expires = agent, channel, chatID, summary, expires
+		return approvalCLIResult{ApprovalID: "apr_test", Status: "pending", ExpiresAt: "2026-12-07T12:15:00Z"}, nil
+	}
+	result := executeMCPTool(context.Background(), &configv2.Config{}, "fractalbot_request_approval", json.RawMessage(`{"agent":"xiaoyi","channel":"telegram","chat_id":"42","summary":"Deploy","expires_in_seconds":60}`))
+	if result.IsError || got.agent != "xiaoyi" || got.channel != "telegram" || got.chatID != "42" || got.summary != "Deploy" || got.expires != 60 {
+		t.Fatalf("result=%+v args=%+v", result, got)
 	}
 }
 

@@ -103,6 +103,10 @@ func (p Paths) Inbox(agent string) string { return filepath.Join(p.root, "inbox"
 // expiry writes one envelope into Inbox through the existing runtimes.
 func (p Paths) Timers() string { return filepath.Join(p.root, "timers") }
 
+// Approvals holds durable pending and resolved human-approval requests.
+// Keeping it under dataDir means a gateway restart never loses a request.
+func (p Paths) Approvals() string { return filepath.Join(p.root, "approvals") }
+
 // ChannelState holds a channel instance's deduplication record, polling
 // offset or cursor.
 func (p Paths) ChannelState(kind, name string) string {

@@ -15,9 +15,10 @@ import (
 
 // Manager starts and stops configured channels.
 type Manager struct {
-	cfg     *configv2.Config
-	secrets map[string]string
-	handler IncomingMessageHandler
+	cfg             *configv2.Config
+	secrets         map[string]string
+	handler         IncomingMessageHandler
+	approvalHandler func(context.Context, ApprovalCallback) error
 	// unavailable records channel instances that cannot start, such as one
 	// whose secret is missing, with the reason. Other channels still start.
 	unavailable map[string]string
@@ -60,6 +61,19 @@ func (m *Manager) SetHandler(handler IncomingMessageHandler) {
 	}
 }
 
+// SetApprovalCallbackHandler wires platform approval-button callbacks to the
+// gateway's durable approval service. It is intentionally separate from
+// ordinary inbound text routing: approval buttons never become agent prompts
+// until the service writes their structured result to the target inbox.
+func (m *Manager) SetApprovalCallbackHandler(handler func(context.Context, ApprovalCallback) error) {
+	m.approvalHandler = handler
+	for _, channel := range m.channels {
+		if aware, ok := channel.(ApprovalCallbackAware); ok {
+			aware.SetApprovalCallbackHandler(handler)
+		}
+	}
+}
+
 // Register adds a channel to the manager.
 func (m *Manager) Register(channel Channel) error {
 	if channel == nil {
@@ -86,8 +100,61 @@ func (m *Manager) Register(channel Channel) error {
 			handlerAware.SetHandler(m.handler)
 		}
 	}
+	if m.approvalHandler != nil {
+		if aware, ok := channel.(ApprovalCallbackAware); ok {
+			aware.SetApprovalCallbackHandler(m.approvalHandler)
+		}
+	}
 	m.channels[name] = channel
 	return nil
+}
+
+// SendApprovalCard sends an interactive approval request through a supported
+// channel. It bypasses plain-text workers because the card payload needs the
+// native channel API, not a string fallback.
+func (m *Manager) SendApprovalCard(ctx context.Context, channelName, chatID string, card ApprovalCard) (string, error) {
+	channelName, err := m.approvalChannelName(channelName)
+	if err != nil {
+		return "", err
+	}
+	sender, ok := m.Get(channelName).(ApprovalCardSender)
+	if !ok {
+		return "", fmt.Errorf("channel %q does not support approval cards", channelName)
+	}
+	return sender.SendApprovalCard(ctx, chatID, card)
+}
+
+// UpdateApprovalCard reflects a terminal decision in the channel UI.
+func (m *Manager) UpdateApprovalCard(ctx context.Context, channelName, chatID, messageID string, card ApprovalCard) error {
+	channelName, err := m.approvalChannelName(channelName)
+	if err != nil {
+		return err
+	}
+	sender, ok := m.Get(channelName).(ApprovalCardSender)
+	if !ok {
+		return fmt.Errorf("channel %q does not support approval cards", channelName)
+	}
+	return sender.UpdateApprovalCard(ctx, chatID, messageID, card)
+}
+
+func (m *Manager) approvalChannelName(channelName string) (string, error) {
+	channelName = strings.ToLower(strings.TrimSpace(channelName))
+	switch channelName {
+	case "telegram":
+		return channelName, nil
+	case "feishu":
+		// Approval requests do not carry a receiver App ID. When exactly one
+		// Feishu application is configured (including a named instance), it is
+		// unambiguous and safe to use it; multiple identities stay rejected.
+		if len(m.feishuByReceiver) == 1 {
+			for _, name := range m.feishuByReceiver {
+				return name, nil
+			}
+		}
+		return m.resolveFeishuOutboundChannel("")
+	default:
+		return "", fmt.Errorf("approval cards currently support feishu or telegram, got %q", channelName)
+	}
 }
 
 // Get returns a channel by name.

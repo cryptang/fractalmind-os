@@ -50,6 +50,8 @@ var fileDownloadFn = downloadFileViaHTTP
 var heartbeatCronSetFn = setHeartbeatCronViaGatewayAPI
 var heartbeatCronResetFn = resetHeartbeatCronViaGatewayAPI
 var heartbeatOutcomeFn = reportHeartbeatOutcomeViaGatewayAPI
+var approvalRequestFn = requestApprovalViaGatewayAPI
+var approvalDecisionFn = decideApprovalViaGatewayAPI
 var relayFn = localruntime.RunRelay
 var antigravityRelayFn = localruntime.RunAntigravityRelay
 var geminiAppRelayFn = localruntime.RunGeminiAppRelay
@@ -90,6 +92,8 @@ func isSVGPath(path string) bool {
 }
 
 const exitCodeRestartRequested = 75
+
+const defaultApprovalLifetime = 15 * time.Minute
 
 var shutdownSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
 
@@ -285,6 +289,8 @@ func runCommand(ctx context.Context, cfg *configv2.Config, args []string, out io
 		return runHeartbeatCommand(ctx, cfg, args[1:], out, logger)
 	case "followup":
 		return runFollowupCommand(ctx, cfg, args[1:], out, logger)
+	case "approval":
+		return runApprovalCommand(ctx, cfg, args[1:], out, logger)
 	case "relay":
 		return runRelayCommand(ctx, cfg, args[1:], out, logger)
 	case "service":
@@ -293,6 +299,70 @@ func runCommand(ctx context.Context, cfg *configv2.Config, args []string, out io
 		return runServiceCommand(cfg, []string{"restart"}, out)
 	default:
 		logger.Printf("unknown command: %s", args[0])
+		return 1
+	}
+}
+
+type approvalCLIResult struct {
+	ApprovalID string `json:"approval_id"`
+	Status     string `json:"status"`
+	ExpiresAt  string `json:"expires_at"`
+}
+
+func runApprovalCommand(ctx context.Context, cfg *configv2.Config, args []string, out io.Writer, logger *log.Logger) int {
+	if len(args) == 0 {
+		logger.Printf("approval command requires request or decide")
+		return 1
+	}
+	switch strings.ToLower(strings.TrimSpace(args[0])) {
+	case "request":
+		fs := flag.NewFlagSet("approval request", flag.ContinueOnError)
+		fs.SetOutput(out)
+		agent := fs.String("agent", "", "target agent to resume after a decision")
+		channel := fs.String("channel", "", "approval channel: feishu or telegram")
+		chatID := fs.String("chat-id", "", "target channel chat ID")
+		summary := fs.String("summary", "", "human-readable summary of the action requiring approval")
+		expiresIn := fs.Duration("expires-in", defaultApprovalLifetime, "approval lifetime (maximum 24h)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 1
+		}
+		if strings.TrimSpace(*agent) == "" || strings.TrimSpace(*channel) == "" || strings.TrimSpace(*chatID) == "" || strings.TrimSpace(*summary) == "" {
+			logger.Printf("--agent, --channel, --chat-id and --summary are required")
+			return 1
+		}
+		if *expiresIn <= 0 || *expiresIn > 24*time.Hour {
+			logger.Printf("--expires-in must be greater than zero and at most 24h")
+			return 1
+		}
+		result, err := approvalRequestFn(ctx, cfg, strings.TrimSpace(*agent), strings.TrimSpace(*channel), strings.TrimSpace(*chatID), strings.TrimSpace(*summary), int64(expiresIn.Seconds()))
+		if err != nil {
+			logger.Printf("failed to request approval: %v", err)
+			return 1
+		}
+		fmt.Fprintf(out, "Approval %s is %s (expires %s)\n", result.ApprovalID, result.Status, result.ExpiresAt)
+		return 0
+	case "decide":
+		fs := flag.NewFlagSet("approval decide", flag.ContinueOnError)
+		fs.SetOutput(out)
+		id := fs.String("id", "", "approval ID")
+		decision := fs.String("decision", "", "approved or rejected")
+		actor := fs.String("actor", "cli", "human actor identifier")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 1
+		}
+		if strings.TrimSpace(*id) == "" || strings.TrimSpace(*decision) == "" {
+			logger.Printf("--id and --decision are required")
+			return 1
+		}
+		result, err := approvalDecisionFn(ctx, cfg, strings.TrimSpace(*id), strings.TrimSpace(*decision), strings.TrimSpace(*actor))
+		if err != nil {
+			logger.Printf("failed to record approval decision: %v", err)
+			return 1
+		}
+		fmt.Fprintf(out, "Approval %s is %s\n", result.ApprovalID, result.Status)
+		return 0
+	default:
+		logger.Printf("unknown approval subcommand: %s", args[0])
 		return 1
 	}
 }
@@ -788,6 +858,59 @@ func postGatewayMessage(ctx context.Context, cfg *configv2.Config, channel strin
 
 func gatewaySendEndpoint(cfg *configv2.Config) string {
 	return gatewayAPIEndpoint(cfg, "/api/v1/message/send")
+}
+
+func gatewayApprovalEndpoint(cfg *configv2.Config, path string) string {
+	return gatewayAPIEndpoint(cfg, "/api/v1/approvals"+path)
+}
+
+func requestApprovalViaGatewayAPI(ctx context.Context, cfg *configv2.Config, agent, channel, chatID, summary string, expiresInSeconds int64) (approvalCLIResult, error) {
+	payload := map[string]any{"agent": agent, "channel": channel, "chat_id": chatID, "summary": summary, "expires_in_seconds": expiresInSeconds}
+	return callApprovalGatewayAPI(ctx, cfg, http.MethodPost, "", payload)
+}
+
+func decideApprovalViaGatewayAPI(ctx context.Context, cfg *configv2.Config, id, decision, actor string) (approvalCLIResult, error) {
+	return callApprovalGatewayAPI(ctx, cfg, http.MethodPost, "/"+url.PathEscape(id)+"/decision", map[string]any{"decision": decision, "actor": actor})
+}
+
+func callApprovalGatewayAPI(ctx context.Context, cfg *configv2.Config, method, suffix string, payload any) (approvalCLIResult, error) {
+	var result approvalCLIResult
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return result, fmt.Errorf("marshal approval request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, gatewayApprovalEndpoint(cfg, suffix), bytes.NewReader(body))
+	if err != nil {
+		return result, fmt.Errorf("create approval request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return result, fmt.Errorf("approval request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	var decoded struct {
+		Status   string            `json:"status"`
+		Approval approvalCLIResult `json:"approval"`
+		Error    string            `json:"error"`
+	}
+	_ = json.Unmarshal(data, &decoded)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		message := strings.TrimSpace(decoded.Error)
+		if message == "" {
+			message = strings.TrimSpace(string(data))
+		}
+		if message == "" {
+			message = http.StatusText(resp.StatusCode)
+		}
+		return result, fmt.Errorf("gateway approval API error (%d): %s", resp.StatusCode, message)
+	}
+	if decoded.Status != "ok" || strings.TrimSpace(decoded.Approval.ApprovalID) == "" {
+		return result, errors.New("gateway approval API returned an invalid response")
+	}
+	return decoded.Approval, nil
 }
 
 func gatewayAPIEndpoint(cfg *configv2.Config, path string) string {

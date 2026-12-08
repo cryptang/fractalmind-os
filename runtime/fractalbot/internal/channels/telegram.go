@@ -36,8 +36,9 @@ type TelegramBot struct {
 	defaultAgent   string
 	agentAllowlist AgentAllowlist
 
-	handler     IncomingMessageHandler
-	userManager *UserManager
+	handler         IncomingMessageHandler
+	approvalHandler func(context.Context, ApprovalCallback) error
+	userManager     *UserManager
 
 	allowedChats           map[int64]struct{}
 	allowedChatsConfigured bool
@@ -124,6 +125,12 @@ func (b *TelegramBot) Mode() string {
 // SetHandler sets the inbound message handler.
 func (b *TelegramBot) SetHandler(handler IncomingMessageHandler) {
 	b.handler = handler
+}
+
+// SetApprovalCallbackHandler wires Inline Keyboard presses to the durable
+// approval service instead of treating them as ordinary agent text.
+func (b *TelegramBot) SetApprovalCallbackHandler(handler func(context.Context, ApprovalCallback) error) {
+	b.approvalHandler = handler
 }
 
 // IsRunning reports whether the bot has been started.
@@ -422,8 +429,16 @@ func (b *TelegramBot) deleteWebhook(ctx context.Context) error {
 }
 
 type telegramUpdate struct {
-	UpdateID int64            `json:"update_id"`
-	Message  *TelegramMessage `json:"message"`
+	UpdateID      int64                  `json:"update_id"`
+	Message       *TelegramMessage       `json:"message"`
+	CallbackQuery *telegramCallbackQuery `json:"callback_query"`
+}
+
+type telegramCallbackQuery struct {
+	ID      string           `json:"id"`
+	From    *TelegramUser    `json:"from"`
+	Message *TelegramMessage `json:"message"`
+	Data    string           `json:"data"`
 }
 
 type telegramGetUpdatesResponse struct {
@@ -439,7 +454,7 @@ func (b *TelegramBot) getUpdates(ctx context.Context) ([]telegramUpdate, error) 
 	payload := map[string]interface{}{
 		"timeout":         int(b.pollingTimeout.Seconds()),
 		"limit":           b.pollingLimit,
-		"allowed_updates": []string{"message"},
+		"allowed_updates": []string{"message", "callback_query"},
 	}
 	if b.nextUpdateID > 0 {
 		payload["offset"] = b.nextUpdateID
@@ -624,11 +639,44 @@ func (b *TelegramBot) handleWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *TelegramBot) handleUpdate(update telegramUpdate) {
+	if update.CallbackQuery != nil {
+		b.handleApprovalCallback(update.CallbackQuery)
+		return
+	}
 	if update.Message == nil || update.Message.From == nil || update.Message.Chat == nil {
 		return
 	}
 	b.markActivity()
 	b.handleIncomingMessage(update.Message)
+}
+
+func (b *TelegramBot) handleApprovalCallback(query *telegramCallbackQuery) {
+	if query == nil || query.From == nil || query.Message == nil || query.Message.Chat == nil {
+		return
+	}
+	if b.allowedChatsConfigured {
+		if _, ok := b.allowedChats[query.Message.Chat.ID]; !ok {
+			return
+		}
+	}
+	if !b.userManager.Authorize(query.From.ID) {
+		return
+	}
+	cb, err := ParseTelegramApprovalCallback(query.Data, strconv.FormatInt(query.From.ID, 10), strconv.FormatInt(query.Message.Chat.ID, 10), strconv.FormatInt(query.Message.MessageID, 10))
+	if err != nil {
+		return
+	}
+	cb.Channel = "telegram"
+	if b.approvalHandler != nil {
+		if err := b.approvalHandler(b.ctx, cb); err != nil {
+			b.markError()
+			log.Printf("Telegram approval callback error: %v", err)
+			_ = b.answerCallbackQuery(b.ctx, query.ID, "Approval could not be recorded")
+			return
+		}
+	}
+	b.markActivity()
+	_ = b.answerCallbackQuery(b.ctx, query.ID, "Approval recorded")
 }
 
 func (b *TelegramBot) handleIncomingMessage(message *TelegramMessage) {
@@ -1360,6 +1408,50 @@ func (b *TelegramBot) Send(ctx context.Context, msg OutboundMessage) (*SendResul
 	return &SendResult{ChannelID: msg.To}, nil
 }
 
+// SendApprovalCard sends an approval summary with Telegram's Inline Keyboard.
+func (b *TelegramBot) SendApprovalCard(ctx context.Context, chatID string, card ApprovalCard) (string, error) {
+	id, err := telegramChatID(chatID)
+	if err != nil {
+		return "", err
+	}
+	var result struct {
+		MessageID int64 `json:"message_id"`
+	}
+	if err := b.telegramRequest(ctx, "sendMessage", map[string]any{
+		"chat_id":      id,
+		"text":         BuildTelegramApprovalText(card),
+		"reply_markup": BuildTelegramApprovalKeyboard(card),
+	}, &result); err != nil {
+		b.markError()
+		return "", err
+	}
+	b.markActivity()
+	return strconv.FormatInt(result.MessageID, 10), nil
+}
+
+// UpdateApprovalCard replaces the button row with a terminal status.
+func (b *TelegramBot) UpdateApprovalCard(ctx context.Context, chatID, messageID string, card ApprovalCard) error {
+	id, err := telegramChatID(chatID)
+	if err != nil {
+		return err
+	}
+	msgID, err := strconv.ParseInt(strings.TrimSpace(messageID), 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid telegram approval message_id %q: %w", messageID, err)
+	}
+	if err := b.telegramRequest(ctx, "editMessageText", map[string]any{
+		"chat_id":      id,
+		"message_id":   msgID,
+		"text":         BuildTelegramApprovalText(card),
+		"reply_markup": BuildTelegramApprovalKeyboard(card),
+	}, nil); err != nil {
+		b.markError()
+		return err
+	}
+	b.markActivity()
+	return nil
+}
+
 // IsAllowed reports whether senderID is on the allowlist.
 func (b *TelegramBot) IsAllowed(senderID string) bool {
 	id, err := strconv.ParseInt(strings.TrimSpace(senderID), 10, 64)
@@ -1371,41 +1463,66 @@ func (b *TelegramBot) IsAllowed(senderID string) bool {
 
 // sendToChat is the internal implementation for sending a Telegram message.
 func (b *TelegramBot) sendToChat(ctx context.Context, chatID int64, text string) error {
-	apiURL := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", b.botToken)
-
 	payload := map[string]interface{}{
 		"chat_id": chatID,
 		"text":    text,
 	}
-
-	jsonPayload, err := json.Marshal(payload)
-	if err != nil {
+	if err := b.telegramRequest(ctx, "sendMessage", payload, nil); err != nil {
 		b.markError()
-		return fmt.Errorf("failed to marshal payload: %w", err)
+		return err
 	}
+	b.markActivity()
+	return nil
+}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, bytes.NewReader(jsonPayload))
+func (b *TelegramBot) answerCallbackQuery(ctx context.Context, id, text string) error {
+	if strings.TrimSpace(id) == "" {
+		return nil
+	}
+	return b.telegramRequest(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": id, "text": text}, nil)
+}
+
+// telegramRequest makes one Bot API call and decodes its result. Keeping this
+// shared makes card sends use the same JSON and error handling as text sends.
+func (b *TelegramBot) telegramRequest(ctx context.Context, method string, payload any, result any) error {
+	body, err := json.Marshal(payload)
 	if err != nil {
-		b.markError()
-		return fmt.Errorf("failed to create request: %w", err)
+		return fmt.Errorf("marshal Telegram %s payload: %w", method, err)
 	}
-
+	apiURL := fmt.Sprintf("https://api.telegram.org/bot%s/%s", b.botToken, method)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("create Telegram %s request: %w", method, err)
+	}
 	req.Header.Set("Content-Type", "application/json")
-
 	resp, err := b.httpClient.Do(req)
 	if err != nil {
-		b.markError()
-		return fmt.Errorf("failed to send request: %w", err)
+		return fmt.Errorf("send Telegram %s request: %w", method, err)
 	}
 	defer resp.Body.Close()
-
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		b.markError()
-		return fmt.Errorf("telegram API returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("telegram %s returned status %d: %s", method, resp.StatusCode, strings.TrimSpace(string(data)))
 	}
-
-	b.markActivity()
+	var envelope struct {
+		OK          bool            `json:"ok"`
+		Result      json.RawMessage `json:"result"`
+		Description string          `json:"description"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return fmt.Errorf("parse Telegram %s response: %w", method, err)
+	}
+	if !envelope.OK {
+		if envelope.Description != "" {
+			return fmt.Errorf("telegram %s failed: %s", method, envelope.Description)
+		}
+		return fmt.Errorf("telegram %s failed", method)
+	}
+	if result != nil && len(envelope.Result) > 0 {
+		if err := json.Unmarshal(envelope.Result, result); err != nil {
+			return fmt.Errorf("parse Telegram %s result: %w", method, err)
+		}
+	}
 	return nil
 }
 

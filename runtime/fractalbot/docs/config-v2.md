@@ -9,7 +9,7 @@ FractalBot's configuration has four concepts:
 | Runtime | `runtimes` | How to deliver: tuning for Claude Desktop, Codex App, DeepSeek Harness and agent-manager |
 | Schedule | `schedules.jobs.<id>` | When to wake an agent, and with what prompt |
 
-The file holds no secret values and no runtime data paths. Secrets are `secret:<name>` references resolved on each machine. Inboxes, deduplication records, polling offsets, schedule state and the optional outbox live under `dataDir` at fixed paths.
+The file holds no secret values and no runtime data paths. Secrets are `secret:<name>` references resolved on each machine. Inboxes, deduplication records, polling offsets, approval state, schedule state and the optional outbox live under `dataDir` at fixed paths.
 
 Version 1 files are not loaded. `fractalbot config check` names the version 2 replacement for each version 1 field it finds (see [Rewriting a version 1 file](#rewriting-a-version-1-file)).
 
@@ -342,6 +342,7 @@ The gateway resolves secrets at startup and keeps them only in memory.
 ```
 <dataDir>/
 ├── inbox/<agent>/                  claudeDesktop, antigravity and geminiApp agents' inboxes
+├── approvals/<approval_id>.json       pending and resolved human approvals (owner-only)
 ├── state/channels/<type>-<name>.json  deduplication, polling offset or cursor
 ├── state/selections.json           /use choices
 ├── state/schedules.json            schedule state and reported outcomes
@@ -362,6 +363,10 @@ crashes after a runtime accepts a timer but before the timer is recorded as
 done, it replays the delivery after restart. Inbox runtimes coalesce a pending
 envelope by timer ID; direct runtimes can observe the retry and should treat a
 timer ID as idempotent.
+
+## Human approvals
+
+`fractalbot approval request --agent <name> --channel feishu|telegram --chat-id <id> --summary <text>` sends an Approve/Reject card. The request is persisted in `<dataDir>/approvals/`; a button decision is recorded once and atomically written as a structured result event to that agent's durable inbox. The gateway only routes the human decision—it does not execute the proposed action. `fractalbot_request_approval` exposes the same request through the local stdio MCP server.
 
 ## Checking
 
