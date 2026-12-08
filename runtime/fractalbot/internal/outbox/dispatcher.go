@@ -12,7 +12,9 @@ import (
 const defaultInterval = time.Second
 
 // DeliverFunc hands one claimed entry to the channel. A nil error means the
-// channel accepted it. The dispatcher does not rewrite the text.
+// channel accepted it. The dispatcher does not rewrite the text. Delivery is
+// at-least-once: a crash after a channel accepts a message but before MarkSent
+// reaches disk can replay that entry after restart.
 type DeliverFunc func(ctx context.Context, entry Entry) error
 
 // Settings tune retries. Zero values use the channel worker's backoff: 5

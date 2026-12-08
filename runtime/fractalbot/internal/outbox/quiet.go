@@ -82,8 +82,15 @@ func channelMatch(pattern, channel string) bool {
 	if pt == "" || ct == "" || pt != ct {
 		return false
 	}
-	if !ph || !ch {
+	if !ph {
 		return true
+	}
+	// A named Feishu rule (for example feishu.xiaoyi) must not apply to a bare
+	// channel. That would silently hold messages for another Feishu bot. Other
+	// channel types currently have one active instance, so their existing
+	// type-level matching remains backward compatible.
+	if !ch {
+		return pt != "feishu"
 	}
 	return pn == cn
 }

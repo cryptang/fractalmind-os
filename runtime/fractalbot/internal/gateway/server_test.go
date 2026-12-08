@@ -17,6 +17,7 @@ import (
 
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/channels"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/configv2"
+	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/outbox"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/router"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/secrets"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/pkg/localruntime"
@@ -137,6 +138,43 @@ func TestStartBindsListenerBeforeStartingFollowupDispatcher(t *testing.T) {
 	adapter.mu.Unlock()
 	if got != 0 {
 		t.Fatalf("follow-up dispatcher started before listener bind: %d deliveries", got)
+	}
+}
+
+func TestStartBindsListenerBeforeStartingOutboxDispatcher(t *testing.T) {
+	server, err := newTestServer(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	_, rawPort, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(rawPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.config.Gateway.Bind = "127.0.0.1"
+	server.config.Gateway.Port = port
+	if _, _, err := server.outboxStore.Enqueue(outbox.Message{Channel: "telegram", To: "1", Text: "must not dispatch"}, time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	called := 0
+	server.outbox = outbox.NewDispatcher(server.outboxStore, func(context.Context, outbox.Entry) error {
+		called++
+		return nil
+	}, outbox.Settings{})
+	if err := server.Start(context.Background()); err == nil {
+		t.Fatal("Start unexpectedly succeeded with occupied listener")
+	}
+	if called != 0 {
+		t.Fatalf("outbox dispatched before listener was bound: %d", called)
 	}
 }
 

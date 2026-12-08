@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/channels"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/configv2"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/outbox"
 )
@@ -58,6 +59,76 @@ func TestAsyncSendQueuesUntilDispatch(t *testing.T) {
 	third := postSend(server, `{"channel":"telegram","to":"1","text":"later","async":true,"dedupe_key":"k1"}`)
 	if third.Code != http.StatusOK || !strings.Contains(third.Body.String(), `"deduped":true`) {
 		t.Fatalf("sent dedupe: %d %s", third.Code, third.Body.String())
+	}
+}
+
+func TestQueuedSharedChannelKeepsAgentPrefix(t *testing.T) {
+	server, _ := newOutboxSendServer(t)
+	rec := postSend(server, `{"channel":"telegram","to":"1","text":"queued update","agent":"cloudbank","async":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("queue: %d %s", rec.Code, rec.Body.String())
+	}
+	var payload messageSendResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	entry := mustOutbox(t, server.outboxStore, payload.ID)
+	if entry.Text != "[cloudbank] queued update" {
+		t.Fatalf("queued shared message bypassed agent prefix: %q", entry.Text)
+	}
+}
+
+func TestQueuedFeishuUsesResolvedInstanceForQuietHours(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 7, 23, 30, 0, 0, loc)
+	store, err := outbox.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	manager := channels.NewManager(nil, nil)
+	for _, spec := range []struct{ name, appID string }{{"assistant", "cli_assistant"}, {"xiaoyi", "cli_xiaoyi"}} {
+		bot, err := channels.NewNamedFeishuBot(spec.name, spec.appID, "test-secret", "", nil, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := manager.Register(bot); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := &Server{
+		config: &configv2.Config{
+			Timezone: "Asia/Shanghai",
+			QuietHours: []configv2.QuietWindow{{
+				Channel: "feishu.assistant", Timezone: "Asia/Shanghai", Start: "22:00", End: "08:00",
+			}},
+		},
+		channels:    manager,
+		outboxStore: store,
+		now:         func() time.Time { return now },
+	}
+	queue := func(receiverID string) outbox.Entry {
+		rec := httptest.NewRecorder()
+		server.enqueueOutbox(rec, messageSendRequest{Channel: "feishu", To: "oc_shared", Text: "notice", ReceiverID: receiverID})
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("queue %s: %d %s", receiverID, rec.Code, rec.Body.String())
+		}
+		var payload messageSendResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		return mustOutbox(t, store, payload.ID)
+	}
+	assistant := queue("cli_assistant")
+	if assistant.Channel != "feishu.assistant" || assistant.NotBefore.IsZero() {
+		t.Fatalf("assistant was not resolved and held: %+v", assistant)
+	}
+	xiaoyi := queue("cli_xiaoyi")
+	if xiaoyi.Channel != "feishu.xiaoyi" || !xiaoyi.NotBefore.IsZero() {
+		t.Fatalf("xiaoyi incorrectly matched assistant quiet window: %+v", xiaoyi)
 	}
 }
 
@@ -125,10 +196,14 @@ func TestOutboxSurvivesRestart(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil || payload.ID == "" {
 		t.Fatalf("queue: %v %s", err, rec.Body.String())
 	}
+	if err := server.outboxStore.Close(); err != nil {
+		t.Fatal(err)
+	}
 	reloaded, err := outbox.Open(server.config.Paths().Outbox())
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer reloaded.Close()
 	var delivered string
 	dispatcher := outbox.NewDispatcher(reloaded, func(_ context.Context, entry outbox.Entry) error {
 		delivered = entry.Text
@@ -164,6 +239,11 @@ func newOutboxSendServer(t *testing.T) (*Server, *fakeSendChannel) {
 	if err := server.channels.Register(telegram); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := server.Stop(); err != nil {
+			t.Errorf("stop server: %v", err)
+		}
+	})
 	return server, telegram
 }
 

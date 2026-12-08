@@ -285,7 +285,7 @@ func mcpTools(nonDestructive bool) []mcpToolDef {
 					},
 					"dedupe_key": map[string]any{
 						"type":        "string",
-						"description": "Idempotency key. The same key is not delivered to the channel twice.",
+						"description": "Idempotency key scoped to the resolved channel, recipient, and agent. Delivery is at-least-once across a crash after a channel accepts a message but before the sent state is saved.",
 					},
 					"urgent": map[string]any{
 						"type":        "boolean",

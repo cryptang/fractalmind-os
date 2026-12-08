@@ -117,6 +117,9 @@ func TestManagerRegistersMultipleFeishuBotsWithReplyIdentityIsolation(t *testing
 	if _, err := manager.Send(context.Background(), "feishu", OutboundMessage{To: "oc_shared", Text: "follow-up", ReceiverID: "cli_support"}); err != nil {
 		t.Fatalf("send via support receiver: %v", err)
 	}
+	if resolved, err := manager.ResolveOutboundChannel("feishu", "cli_support"); err != nil || resolved != "feishu.support" {
+		t.Fatalf("canonical Feishu receiver resolution: %q err=%v", resolved, err)
+	}
 	if len(supportReplies) != 2 || supportReplies[1].text != "follow-up" || supportReplies[1].receiveIDType != "chat_id" {
 		t.Fatalf("support outbound=%#v", supportReplies)
 	}

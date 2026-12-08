@@ -11,11 +11,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -29,9 +31,11 @@ const (
 	// StatusDead exhausted retries or failed permanently. The reason is LastError.
 	StatusDead = "dead"
 
-	maxTextBytes = 64 << 10
-	maxDedupeLen = 200
-	deadDirName  = "dead"
+	maxTextBytes   = 64 << 10
+	maxDedupeLen   = 200
+	deadDirName    = "dead"
+	corruptDirName = "corrupt"
+	maxSentEntries = 1000
 )
 
 // ErrNotFound means no entry has that id.
@@ -77,14 +81,16 @@ type Message struct {
 
 // Store is the atomic directory of outbox files.
 type Store struct {
-	dir     string
-	mu      sync.Mutex
-	entries map[string]Entry
+	dir      string
+	mu       sync.Mutex
+	entries  map[string]Entry
+	lockFile *os.File
 }
 
-// Open creates dir and loads every entry. A file that is not valid JSON or
-// disagrees with its name fails the open, so a restart cannot drop one.
-// Entries left in sending by a crash return to pending and are retried.
+// Open creates dir and loads every entry. Only one process may own an outbox
+// directory at a time. Corrupt records are quarantined instead of preventing
+// the healthy queue from recovering. Entries left in sending by a crash return
+// to pending and are retried.
 func Open(dir string) (*Store, error) {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
@@ -96,13 +102,28 @@ func Open(dir string) (*Store, error) {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("secure outbox directory: %w", err)
 	}
-	s := &Store{dir: dir, entries: map[string]Entry{}}
+	lockFile, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open outbox lock: %w", err)
+	}
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lockFile.Close()
+		return nil, fmt.Errorf("outbox directory is already in use: %w", err)
+	}
+	if err := lockFile.Chmod(0o600); err != nil {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+		return nil, fmt.Errorf("secure outbox lock: %w", err)
+	}
+	s := &Store{dir: dir, entries: map[string]Entry{}, lockFile: lockFile}
 	if err := s.loadDir(dir, false); err != nil {
+		_ = s.Close()
 		return nil, err
 	}
 	deadDir := filepath.Join(dir, deadDirName)
 	if st, err := os.Stat(deadDir); err == nil && st.IsDir() {
 		if err := s.loadDir(deadDir, true); err != nil {
+			_ = s.Close()
 			return nil, err
 		}
 	}
@@ -114,11 +135,38 @@ func Open(dir string) (*Store, error) {
 		// at-least-once across a crash; dedupe_key still blocks a second enqueue.
 		entry.Status = StatusPending
 		if err := s.writeRootLocked(entry); err != nil {
+			_ = s.Close()
 			return nil, err
 		}
 		s.entries[id] = entry
 	}
+	if err := s.pruneSentLocked(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
 	return s, nil
+}
+
+// Close releases the process-wide directory ownership lock. It is safe to
+// call more than once.
+func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lockFile == nil {
+		return nil
+	}
+	if err := syscall.Flock(int(s.lockFile.Fd()), syscall.LOCK_UN); err != nil {
+		return fmt.Errorf("unlock outbox directory: %w", err)
+	}
+	err := s.lockFile.Close()
+	s.lockFile = nil
+	if err != nil {
+		return fmt.Errorf("close outbox lock: %w", err)
+	}
+	return nil
 }
 
 // Enqueue persists a pending entry. A dedupe key that already belongs to any
@@ -149,7 +197,7 @@ func (s *Store) Enqueue(msg Message, now time.Time) (Entry, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if msg.DedupeKey != "" {
-		if existing, ok := s.findDedupeLocked(msg.DedupeKey); ok {
+		if existing, ok := s.findDedupeLocked(msg); ok {
 			return existing, true, nil
 		}
 	}
@@ -293,6 +341,11 @@ func (s *Store) finishLocked(id, status, reason string, next, now time.Time) (En
 		return Entry{}, err
 	}
 	s.entries[id] = entry
+	if status == StatusSent {
+		if err := s.pruneSentLocked(); err != nil {
+			return Entry{}, err
+		}
+	}
 	return entry, nil
 }
 
@@ -309,7 +362,7 @@ func dueLocked(entry Entry, now time.Time) bool {
 	return true
 }
 
-func (s *Store) findDedupeLocked(dedupe string) (Entry, bool) {
+func (s *Store) findDedupeLocked(msg Message) (Entry, bool) {
 	var found Entry
 	ok := false
 	rank := func(status string) int {
@@ -327,7 +380,10 @@ func (s *Store) findDedupeLocked(dedupe string) (Entry, bool) {
 		}
 	}
 	for _, entry := range s.entries {
-		if entry.DedupeKey != dedupe {
+		// A caller may reuse a key for another recipient, channel, or agent.
+		// Keep the idempotency boundary narrow so unrelated conversations are
+		// never suppressed by a coincidental key.
+		if entry.DedupeKey != msg.DedupeKey || entry.Channel != msg.Channel || entry.To != msg.To || entry.Agent != msg.Agent {
 			continue
 		}
 		if !ok || rank(entry.Status) > rank(found.Status) || (entry.Status == found.Status && entry.ID < found.ID) {
@@ -351,23 +407,43 @@ func (s *Store) loadDir(dir string, dead bool) error {
 		path := filepath.Join(dir, name)
 		loaded, err := readEntryFile(path)
 		if err != nil {
-			return fmt.Errorf("load outbox %s: %w", name, err)
+			if quarantineErr := s.quarantine(path, dead); quarantineErr != nil {
+				return fmt.Errorf("quarantine corrupt outbox %s: %w", name, quarantineErr)
+			}
+			log.Printf("outbox: quarantined corrupt entry %s: %v", name, err)
+			continue
 		}
 		id := strings.TrimSuffix(name, ".json")
 		if loaded.ID != id {
-			return fmt.Errorf("load outbox %s: id %q does not match file name", name, loaded.ID)
+			if quarantineErr := s.quarantine(path, dead); quarantineErr != nil {
+				return fmt.Errorf("quarantine corrupt outbox %s: %w", name, quarantineErr)
+			}
+			log.Printf("outbox: quarantined entry %s with mismatched id %q", name, loaded.ID)
+			continue
 		}
 		if err := validateEntry(loaded); err != nil {
-			return fmt.Errorf("load outbox %s: %w", name, err)
+			if quarantineErr := s.quarantine(path, dead); quarantineErr != nil {
+				return fmt.Errorf("quarantine corrupt outbox %s: %w", name, quarantineErr)
+			}
+			log.Printf("outbox: quarantined invalid entry %s: %v", name, err)
+			continue
 		}
 		if dead && loaded.Status != StatusDead {
-			return fmt.Errorf("load outbox %s: archived entry is %s", name, loaded.Status)
+			if quarantineErr := s.quarantine(path, true); quarantineErr != nil {
+				return fmt.Errorf("quarantine corrupt outbox %s: %w", name, quarantineErr)
+			}
+			log.Printf("outbox: quarantined non-dead archived entry %s", name)
+			continue
 		}
 		if prev, ok := s.entries[loaded.ID]; ok {
 			if prev.Status == StatusDead && loaded.Status == StatusDead {
 				continue
 			}
-			return fmt.Errorf("load outbox %s: duplicate id", name)
+			if quarantineErr := s.quarantine(path, dead); quarantineErr != nil {
+				return fmt.Errorf("quarantine duplicate outbox %s: %w", name, quarantineErr)
+			}
+			log.Printf("outbox: quarantined duplicate entry %s", name)
+			continue
 		}
 		s.entries[loaded.ID] = loaded
 	}
@@ -396,6 +472,9 @@ func (s *Store) archiveLocked(entry Entry) error {
 	}
 	if err := os.Remove(filepath.Join(s.dir, entry.ID+".json")); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("archive outbox entry: %w", err)
+	}
+	if err := syncDirectory(s.dir); err != nil {
+		return fmt.Errorf("sync outbox archive: %w", err)
 	}
 	return nil
 }
@@ -431,6 +510,71 @@ func writeEntryFile(final string, entry Entry) error {
 	}
 	if err := os.Rename(tmpPath, final); err != nil {
 		return fmt.Errorf("commit outbox entry: %w", err)
+	}
+	if err := syncDirectory(dir); err != nil {
+		return fmt.Errorf("sync outbox directory: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) quarantine(path string, dead bool) error {
+	dir := filepath.Join(s.dir, corruptDirName)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
+	name := filepath.Base(path)
+	if dead {
+		name = "dead-" + name
+	}
+	final := filepath.Join(dir, name)
+	if _, err := os.Stat(final); err == nil {
+		final = filepath.Join(dir, fmt.Sprintf("%d-%s", time.Now().UnixNano(), name))
+	}
+	if err := os.Rename(path, final); err != nil {
+		return err
+	}
+	if err := syncDirectory(filepath.Dir(path)); err != nil {
+		return err
+	}
+	return syncDirectory(dir)
+}
+
+func (s *Store) pruneSentLocked() error {
+	var sent []Entry
+	for _, entry := range s.entries {
+		if entry.Status == StatusSent {
+			sent = append(sent, entry)
+		}
+	}
+	if len(sent) <= maxSentEntries {
+		return nil
+	}
+	sort.Slice(sent, func(i, j int) bool {
+		if !sent[i].SentAt.Equal(sent[j].SentAt) {
+			return sent[i].SentAt.Before(sent[j].SentAt)
+		}
+		return sent[i].ID < sent[j].ID
+	})
+	for _, entry := range sent[:len(sent)-maxSentEntries] {
+		if err := os.Remove(filepath.Join(s.dir, entry.ID+".json")); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("prune sent outbox entry: %w", err)
+		}
+		delete(s.entries, entry.ID)
+	}
+	return syncDirectory(s.dir)
+}
+
+func syncDirectory(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := f.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOTSUP) {
+		return err
 	}
 	return nil
 }

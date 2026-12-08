@@ -224,6 +224,11 @@ func (s *Server) Stop() error {
 			return fmt.Errorf("failed to stop outbox: %w", err)
 		}
 	}
+	if s.outboxStore != nil {
+		if err := s.outboxStore.Close(); err != nil {
+			return fmt.Errorf("failed to close outbox: %w", err)
+		}
+	}
 	if err := s.heartbeat.Stop(ctx); err != nil {
 		return fmt.Errorf("failed to stop schedules: %w", err)
 	}

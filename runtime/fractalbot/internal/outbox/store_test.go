@@ -182,6 +182,114 @@ func TestDedupeKeyDoesNotSendTwice(t *testing.T) {
 	}
 }
 
+func TestDedupeScopeIncludesChannelRecipientAndAgent(t *testing.T) {
+	store := openTestStore(t)
+	now := time.Now()
+	first, deduped, err := store.Enqueue(Message{Channel: "telegram", To: "one", Text: "first", Agent: "alpha", DedupeKey: "same"}, now)
+	if err != nil || deduped {
+		t.Fatalf("first enqueue: deduped=%t err=%v", deduped, err)
+	}
+	for _, msg := range []Message{
+		{Channel: "telegram", To: "two", Text: "other recipient", Agent: "alpha", DedupeKey: "same"},
+		{Channel: "slack", To: "one", Text: "other channel", Agent: "alpha", DedupeKey: "same"},
+		{Channel: "telegram", To: "one", Text: "other agent", Agent: "beta", DedupeKey: "same"},
+	} {
+		entry, wasDeduped, err := store.Enqueue(msg, now)
+		if err != nil || wasDeduped || entry.ID == first.ID {
+			t.Fatalf("scope collision for %+v: entry=%+v deduped=%t err=%v", msg, entry, wasDeduped, err)
+		}
+	}
+	match, wasDeduped, err := store.Enqueue(Message{Channel: "telegram", To: "one", Text: "repeat", Agent: "alpha", DedupeKey: "same"}, now)
+	if err != nil || !wasDeduped || match.ID != first.ID {
+		t.Fatalf("matching dedupe: entry=%+v deduped=%t err=%v", match, wasDeduped, err)
+	}
+}
+
+func TestStoreDirectoryLockAndRelease(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir); err == nil {
+		t.Fatal("second store unexpectedly acquired directory lock")
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open after release: %v", err)
+	}
+	defer reopened.Close()
+}
+
+func TestOpenQuarantinesCorruptEntry(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, _, err := store.Enqueue(Message{Channel: "telegram", To: "1", Text: "healthy"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "broken.json"), []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open with corrupt entry: %v", err)
+	}
+	defer reopened.Close()
+	if _, err := reopened.Get(good.ID); err != nil {
+		t.Fatalf("healthy entry did not recover: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, corruptDirName, "broken.json")); err != nil {
+		t.Fatalf("corrupt entry was not quarantined: %v", err)
+	}
+}
+
+func TestCrashAfterChannelAcceptBeforeSentReplaysAtLeastOnce(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, _, err := store.Enqueue(Message{Channel: "telegram", To: "1", Text: "replay", DedupeKey: "crash"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := store.ClaimDue(time.Now().Add(time.Second))
+	if err != nil || len(claimed) != 1 || claimed[0].ID != entry.ID {
+		t.Fatalf("claim: %+v err=%v", claimed, err)
+	}
+	// Simulate the channel accepting this attempt, followed by a process crash
+	// before the dispatcher could persist MarkSent.
+	channelAccepts := 1
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	dispatcher := NewDispatcher(reopened, func(context.Context, Entry) error {
+		channelAccepts++
+		return nil
+	}, Settings{})
+	if err := dispatcher.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if channelAccepts != 2 || mustGet(t, reopened, entry.ID).Status != StatusSent {
+		t.Fatalf("at-least-once recovery: accepts=%d entry=%+v", channelAccepts, mustGet(t, reopened, entry.ID))
+	}
+}
+
 func TestQuietHoursQueueAndReleaseInOrder(t *testing.T) {
 	loc := mustLoc(t, "Asia/Shanghai")
 	quiet := time.Date(2026, 12, 7, 23, 30, 0, 0, loc)
@@ -241,6 +349,24 @@ func TestQuietHoursQueueAndReleaseInOrder(t *testing.T) {
 	}
 }
 
+func TestNamedQuietWindowDoesNotMatchAnotherNamedChannel(t *testing.T) {
+	loc := mustLoc(t, "Asia/Shanghai")
+	now := time.Date(2026, 12, 7, 23, 30, 0, 0, loc)
+	windows := []configv2.QuietWindow{{Channel: "feishu.xiaoyi", Timezone: "Asia/Shanghai", Start: "22:00", End: "08:00"}}
+	wrong, err := ReleaseAt(now, windows, "", "feishu.terra", "")
+	if err != nil || !wrong.IsZero() {
+		t.Fatalf("named rule held another Feishu bot: release=%s err=%v", wrong, err)
+	}
+	bare, err := ReleaseAt(now, windows, "", "feishu", "")
+	if err != nil || !bare.IsZero() {
+		t.Fatalf("named rule held unresolved Feishu channel: release=%s err=%v", bare, err)
+	}
+	right, err := ReleaseAt(now, windows, "", "feishu.xiaoyi", "")
+	if err != nil || right.IsZero() {
+		t.Fatalf("named rule did not match named Feishu bot: release=%s err=%v", right, err)
+	}
+}
+
 func TestUrgentBypassesQuietHours(t *testing.T) {
 	loc := mustLoc(t, "Asia/Shanghai")
 	quiet := time.Date(2026, 12, 7, 23, 30, 0, 0, loc)
@@ -290,10 +416,14 @@ func TestRestartResumesPending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
 	reloaded, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer reloaded.Close()
 	var got string
 	dispatcher := NewDispatcher(reloaded, func(_ context.Context, entry Entry) error {
 		got = entry.Text
@@ -325,10 +455,14 @@ func TestRestartRetriesSending(t *testing.T) {
 	if err != nil || len(claimed) != 1 || claimed[0].Status != StatusSending {
 		t.Fatalf("claim: %+v err=%v", claimed, err)
 	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
 	reloaded, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer reloaded.Close()
 	got := mustGet(t, reloaded, entry.ID)
 	if got.Status != StatusPending {
 		t.Fatalf("sending entry was not resumed: %+v", got)
@@ -418,6 +552,11 @@ func openTestStore(t *testing.T) *Store {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
 	return store
 }
 

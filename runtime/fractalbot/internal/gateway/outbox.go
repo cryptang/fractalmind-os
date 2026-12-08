@@ -41,6 +41,12 @@ func (s *Server) enqueueOutbox(w http.ResponseWriter, request messageSendRequest
 		writeJSON(w, http.StatusServiceUnavailable, messageSendResponse{Status: "error", Error: "outbox unavailable"})
 		return
 	}
+	channel, err := s.channels.ResolveOutboundChannel(request.Channel, request.ReceiverID)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, messageSendResponse{Status: "error", Error: err.Error()})
+		return
+	}
+	request.Channel = channel
 	now := s.clock()
 	var notBefore time.Time
 	if !request.Urgent && s.config != nil {
