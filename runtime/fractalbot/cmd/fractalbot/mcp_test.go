@@ -196,15 +196,15 @@ func TestMCPRequestApprovalTool(t *testing.T) {
 	orig := approvalRequestFn
 	t.Cleanup(func() { approvalRequestFn = orig })
 	var got struct {
-		agent, channel, chatID, summary string
-		expires                         int64
+		agent, channel, chatID, receiverID, summary string
+		expires                                     int64
 	}
-	approvalRequestFn = func(_ context.Context, _ *configv2.Config, agent, channel, chatID, summary string, expires int64) (approvalCLIResult, error) {
-		got.agent, got.channel, got.chatID, got.summary, got.expires = agent, channel, chatID, summary, expires
+	approvalRequestFn = func(_ context.Context, _ *configv2.Config, agent, channel, chatID, receiverID, summary string, expires int64) (approvalCLIResult, error) {
+		got.agent, got.channel, got.chatID, got.receiverID, got.summary, got.expires = agent, channel, chatID, receiverID, summary, expires
 		return approvalCLIResult{ApprovalID: "apr_test", Status: "pending", ExpiresAt: "2026-12-07T12:15:00Z"}, nil
 	}
-	result := executeMCPTool(context.Background(), &configv2.Config{}, "fractalbot_request_approval", json.RawMessage(`{"agent":"xiaoyi","channel":"telegram","chat_id":"42","summary":"Deploy","expires_in_seconds":60}`))
-	if result.IsError || got.agent != "xiaoyi" || got.channel != "telegram" || got.chatID != "42" || got.summary != "Deploy" || got.expires != 60 {
+	result := executeMCPTool(context.Background(), &configv2.Config{}, "fractalbot_request_approval", json.RawMessage(`{"agent":"xiaoyi","channel":"feishu.xiaoyi","chat_id":"ou_42","receiver_id":"cli_xiaoyi","summary":"Deploy","expires_in_seconds":60}`))
+	if result.IsError || got.agent != "xiaoyi" || got.channel != "feishu.xiaoyi" || got.chatID != "ou_42" || got.receiverID != "cli_xiaoyi" || got.summary != "Deploy" || got.expires != 60 {
 		t.Fatalf("result=%+v args=%+v", result, got)
 	}
 }

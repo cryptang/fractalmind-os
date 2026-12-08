@@ -15,6 +15,7 @@ import (
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/approvals"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/channels"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/configv2"
+	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/router"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/pkg/localruntime"
 )
 
@@ -24,27 +25,41 @@ type fakeApprovalTransport struct {
 	err     error
 }
 
-func (f *fakeApprovalTransport) SendApprovalCard(_ context.Context, _, _ string, card channels.ApprovalCard) (string, error) {
+type approvalTestAdapter struct{ requests []localruntime.Request }
+
+func (a *approvalTestAdapter) Name() string { return "testRuntime" }
+func (a *approvalTestAdapter) Capabilities() localruntime.Capabilities {
+	return localruntime.Capabilities{DurableQueue: true}
+}
+func (a *approvalTestAdapter) Presence(context.Context, localruntime.Target) localruntime.Presence {
+	return localruntime.Online
+}
+func (a *approvalTestAdapter) Deliver(_ context.Context, _ localruntime.Target, req localruntime.Request) localruntime.Result {
+	a.requests = append(a.requests, req)
+	return localruntime.Result{Status: localruntime.Queued, EnvelopeID: req.Envelope.ID}
+}
+
+func (f *fakeApprovalTransport) SendApprovalCard(_ context.Context, _, _, _ string, card channels.ApprovalCard) (string, error) {
 	if f.err != nil {
 		return "", f.err
 	}
 	f.sent = append(f.sent, card)
 	return "99", nil
 }
-func (f *fakeApprovalTransport) UpdateApprovalCard(_ context.Context, _, _, _ string, card channels.ApprovalCard) error {
+func (f *fakeApprovalTransport) UpdateApprovalCard(_ context.Context, _, _, _, _ string, card channels.ApprovalCard) error {
 	f.updated = append(f.updated, card)
 	return nil
 }
 
 func approvalTestConfig(t *testing.T) *configv2.Config {
 	t.Helper()
-	return &configv2.Config{DataDir: t.TempDir(), Agents: map[string]configv2.Agent{"xiaoyi": {}}}
+	return &configv2.Config{DataDir: t.TempDir(), Agents: map[string]configv2.Agent{"xiaoyi": {Runtime: configv2.RuntimeGeminiApp, Session: "c_01234567"}}}
 }
 
 func TestApprovalCallbackWritesOneStructuredInboxEvent(t *testing.T) {
 	cfg := approvalTestConfig(t)
 	transport := &fakeApprovalTransport{}
-	svc := newApprovalService(cfg, transport)
+	svc := newApprovalService(cfg, transport, nil)
 	now := time.Now().UTC()
 	svc.now = func() time.Time { return now }
 	svc.store = newApprovalStoreForTest(cfg.Paths().Approvals(), now)
@@ -61,7 +76,7 @@ func TestApprovalCallbackWritesOneStructuredInboxEvent(t *testing.T) {
 	}
 	// Simulate a gateway restart before a platform retries the same callback.
 	// The persisted state/receipt must still suppress a second inbox event.
-	restarted := newApprovalService(cfg, transport)
+	restarted := newApprovalService(cfg, transport, nil)
 	restarted.now = svc.now
 	if err := restarted.HandleCallback(context.Background(), cb); err != nil {
 		t.Fatal(err)
@@ -94,7 +109,7 @@ func TestApprovalCallbackWritesOneStructuredInboxEvent(t *testing.T) {
 
 func TestApprovalCallbackExpiryDoesNotWriteInbox(t *testing.T) {
 	cfg := approvalTestConfig(t)
-	svc := newApprovalService(cfg, &fakeApprovalTransport{})
+	svc := newApprovalService(cfg, &fakeApprovalTransport{}, nil)
 	now := time.Now().UTC()
 	svc.now = func() time.Time { return now }
 	svc.store = newApprovalStoreForTest(cfg.Paths().Approvals(), now)
@@ -103,7 +118,7 @@ func TestApprovalCallbackExpiryDoesNotWriteInbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc.now = func() time.Time { return now.Add(time.Second) }
-	if err := svc.HandleCallback(context.Background(), channels.ApprovalCallback{Channel: "feishu", ApprovalID: a.ApprovalID, Decision: "approved", Actor: "ou_x", ChatID: "oc_x"}); err != nil {
+	if err := svc.HandleCallback(context.Background(), channels.ApprovalCallback{Channel: "feishu", ApprovalID: a.ApprovalID, Decision: "approved", Actor: "ou_x", ChatID: "oc_x", MessageID: "99"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(cfg.Paths().Inbox("xiaoyi")); !errors.Is(err, os.ErrNotExist) {
@@ -113,7 +128,7 @@ func TestApprovalCallbackExpiryDoesNotWriteInbox(t *testing.T) {
 
 func TestApprovalHTTPCreateAndDecision(t *testing.T) {
 	cfg := approvalTestConfig(t)
-	svc := newApprovalService(cfg, &fakeApprovalTransport{})
+	svc := newApprovalService(cfg, &fakeApprovalTransport{}, nil)
 	server := &Server{approvals: svc}
 	request := httptest.NewRequest(http.MethodPost, "/api/v1/approvals", bytes.NewBufferString(`{"agent":"xiaoyi","channel":"telegram","chat_id":"42","summary":"Deploy","expires_in_seconds":60}`))
 	request.RemoteAddr = "127.0.0.1:12345"
@@ -132,6 +147,63 @@ func TestApprovalHTTPCreateAndDecision(t *testing.T) {
 	server.handleApprovals(rec, decision)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("decision status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestApprovalResultUsesConfiguredRuntimeInsteadOfDirectInboxWrite(t *testing.T) {
+	cfg := approvalTestConfig(t)
+	cfg.Agents["xiaoyi"] = configv2.Agent{Runtime: "testRuntime"}
+	adapter := &approvalTestAdapter{}
+	rt := router.New(cfg, map[string]localruntime.Adapter{"testRuntime": adapter})
+	svc := newApprovalService(cfg, &fakeApprovalTransport{}, rt)
+	a, err := svc.Request(context.Background(), approvalRequest{Agent: "xiaoyi", Channel: "telegram", ChatID: "42", Summary: "Deploy", ExpiresInSecond: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.HandleCallback(context.Background(), channels.ApprovalCallback{Channel: "telegram", ApprovalID: a.ApprovalID, Decision: "approved", Actor: "7", ChatID: "42", MessageID: "99"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(adapter.requests) != 1 || adapter.requests[0].Envelope.Source != "approval" || adapter.requests[0].Envelope.SelectedAgent != "xiaoyi" {
+		t.Fatalf("runtime requests=%+v", adapter.requests)
+	}
+	if _, err := os.Stat(cfg.Paths().Inbox("xiaoyi")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("approval bypassed configured runtime and wrote inbox: %v", err)
+	}
+}
+
+func TestFeishuPrivateApprovalUsesMessageIDAndNamedReceiver(t *testing.T) {
+	cfg := approvalTestConfig(t)
+	svc := newApprovalService(cfg, &fakeApprovalTransport{}, nil)
+	a, err := svc.Request(context.Background(), approvalRequest{Agent: "xiaoyi", Channel: "feishu.xiaoyi", ReceiverID: "cli_xiaoyi", ChatID: "ou_alice", Summary: "Deploy", ExpiresInSecond: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.ReceiverID != "cli_xiaoyi" {
+		t.Fatalf("receiver_id=%q", a.ReceiverID)
+	}
+	wrong := channels.ApprovalCallback{Channel: "feishu", ReceiverID: "cli_xiaoyi", ApprovalID: a.ApprovalID, Decision: "approved", ChatID: "oc_direct", MessageID: "wrong"}
+	if err := svc.HandleCallback(context.Background(), wrong); err == nil {
+		t.Fatal("expected wrong Feishu message ID to be rejected")
+	}
+	valid := wrong
+	valid.MessageID = "99"
+	if err := svc.HandleCallback(context.Background(), valid); err != nil {
+		t.Fatalf("private callback should bind by message ID: %v", err)
+	}
+}
+
+func TestFeishuGroupApprovalRequiresChatAndMessageID(t *testing.T) {
+	cfg := approvalTestConfig(t)
+	svc := newApprovalService(cfg, &fakeApprovalTransport{}, nil)
+	a, err := svc.Request(context.Background(), approvalRequest{Agent: "xiaoyi", Channel: "feishu", ChatID: "oc_group", Summary: "Deploy", ExpiresInSecond: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.HandleCallback(context.Background(), channels.ApprovalCallback{Channel: "feishu", ApprovalID: a.ApprovalID, Decision: "approved", ChatID: "oc_other", MessageID: "99"}); err == nil {
+		t.Fatal("expected group chat mismatch")
+	}
+	if err := svc.HandleCallback(context.Background(), channels.ApprovalCallback{Channel: "feishu", ApprovalID: a.ApprovalID, Decision: "approved", ChatID: "oc_group", MessageID: "wrong"}); err == nil {
+		t.Fatal("expected group message mismatch")
 	}
 }
 

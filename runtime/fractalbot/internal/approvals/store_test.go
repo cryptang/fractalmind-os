@@ -12,7 +12,7 @@ func TestStorePersistsDecisionAcrossRestart(t *testing.T) {
 	store := NewStore(dir)
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	store.now = func() time.Time { return now }
-	a, err := store.Create("xiaoyi", "telegram", "123", "Deploy production", now.Add(time.Hour))
+	a, err := store.Create("xiaoyi", "telegram", "123", "", "Deploy production", now.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +38,7 @@ func TestStoreExpiresPendingApproval(t *testing.T) {
 	store := NewStore(t.TempDir())
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	store.now = func() time.Time { return now }
-	a, err := store.Create("xiaoyi", "feishu", "oc_x", "Delete records", now.Add(time.Minute))
+	a, err := store.Create("xiaoyi", "feishu", "oc_x", "cli_x", "Delete records", now.Add(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,5 +46,27 @@ func TestStoreExpiresPendingApproval(t *testing.T) {
 	got, changed, err := store.Decide(a.ApprovalID, StatusApproved, "ou_x")
 	if err != nil || changed || got.Status != StatusExpired {
 		t.Fatalf("expiry decision=%+v changed=%t err=%v", got, changed, err)
+	}
+}
+
+func TestStoreSetMessageIDOnlyWhilePending(t *testing.T) {
+	store := NewStore(t.TempDir())
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	store.now = func() time.Time { return now }
+	a, err := store.Create("xiaoyi", "feishu", "oc_x", "cli_x", "Deploy", now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetMessageID(a.ApprovalID, "om_1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetMessageID(a.ApprovalID, "om_2"); err == nil {
+		t.Fatal("expected second message ID to be rejected")
+	}
+	if _, _, err := store.Decide(a.ApprovalID, StatusApproved, "ou_1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetMessageID(a.ApprovalID, "om_3"); err == nil {
+		t.Fatal("expected decided approval message ID to be rejected")
 	}
 }

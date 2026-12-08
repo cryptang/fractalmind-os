@@ -408,6 +408,7 @@ func (b *FeishuBot) handleApprovalAction(ctx context.Context, event *callback.Ca
 		return &callback.CardActionTriggerResponse{Toast: &callback.Toast{Type: "error", Content: "Invalid approval action"}}, nil
 	}
 	cb.Channel = "feishu"
+	cb.ReceiverID = b.appID
 	if b.approvalHandler == nil {
 		return &callback.CardActionTriggerResponse{Toast: &callback.Toast{Type: "error", Content: "Approval service unavailable"}}, nil
 	}

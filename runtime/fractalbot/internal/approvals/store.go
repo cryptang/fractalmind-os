@@ -30,6 +30,9 @@ type Approval struct {
 	Agent      string `json:"agent"`
 	Channel    string `json:"channel"`
 	ChatID     string `json:"chat_id"`
+	// ReceiverID is the Feishu App ID selected for a card. It keeps named
+	// Feishu identities stable from the request through the callback.
+	ReceiverID string `json:"receiver_id,omitempty"`
 	Summary    string `json:"summary"`
 	Status     string `json:"status"`
 	Actor      string `json:"actor,omitempty"`
@@ -65,7 +68,7 @@ func NewStore(dir string) *Store {
 
 func (s *Store) Dir() string { return s.dir }
 
-func (s *Store) Create(agent, channel, chatID, summary string, expiresAt time.Time) (Approval, error) {
+func (s *Store) Create(agent, channel, chatID, receiverID, summary string, expiresAt time.Time) (Approval, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if strings.TrimSpace(agent) == "" || strings.TrimSpace(channel) == "" || strings.TrimSpace(chatID) == "" || strings.TrimSpace(summary) == "" {
@@ -84,6 +87,7 @@ func (s *Store) Create(agent, channel, chatID, summary string, expiresAt time.Ti
 		Agent:      strings.TrimSpace(agent),
 		Channel:    strings.ToLower(strings.TrimSpace(channel)),
 		ChatID:     strings.TrimSpace(chatID),
+		ReceiverID: strings.TrimSpace(receiverID),
 		Summary:    strings.TrimSpace(summary),
 		Status:     StatusPending,
 		CreatedAt:  now.Format(time.RFC3339Nano),
@@ -109,7 +113,17 @@ func (s *Store) SetMessageID(id, messageID string) (Approval, error) {
 	if err != nil {
 		return Approval{}, err
 	}
-	a.MessageID = strings.TrimSpace(messageID)
+	messageID = strings.TrimSpace(messageID)
+	if a.Status != StatusPending {
+		return a, errors.New("approval is no longer pending")
+	}
+	if messageID == "" {
+		return a, errors.New("message_id is required")
+	}
+	if a.MessageID != "" && a.MessageID != messageID {
+		return a, errors.New("approval message_id is already set")
+	}
+	a.MessageID = messageID
 	return a, s.writeLocked(a)
 }
 
@@ -212,6 +226,10 @@ func (s *Store) writeLocked(a Approval) error {
 	if err := enc.Encode(a); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("encode approval: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync approval temp file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close approval temp file: %w", err)

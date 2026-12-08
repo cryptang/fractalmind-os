@@ -28,6 +28,7 @@ type ApprovalCallback struct {
 	Actor      string
 	ChatID     string
 	MessageID  string
+	ReceiverID string
 }
 
 // ApprovalCardSender is implemented by channels that can show/update a card.
@@ -47,7 +48,7 @@ type ApprovalCallbackAware interface {
 func BuildFeishuApprovalCard(card ApprovalCard) map[string]any {
 	status := approvalStatusText(card.Status, card.Actor)
 	elements := []any{
-		map[string]any{"tag": "markdown", "content": "**Approval required**\\n" + card.Summary},
+		map[string]any{"tag": "markdown", "content": "**Approval required**\n" + card.Summary},
 		map[string]any{"tag": "note", "elements": []any{map[string]any{"tag": "plain_text", "content": "Expires " + card.ExpiresAt.UTC().Format(time.RFC3339)}}},
 	}
 	if card.Status == "" || card.Status == "pending" {
@@ -99,14 +100,21 @@ func BuildTelegramApprovalText(card ApprovalCard) string {
 // ParseTelegramApprovalCallback parses a compact callback_data value.
 func ParseTelegramApprovalCallback(data, actor, chatID, messageID string) (ApprovalCallback, error) {
 	parts := strings.Split(strings.TrimSpace(data), ":")
-	if len(parts) != 4 || parts[0] != "fractalbot" || parts[1] != "approval" {
-		return ApprovalCallback{}, errors.New("not a FractalBot approval callback")
+	if len(parts) == 4 && parts[0] == "fb" && parts[1] == "apr" {
+		decision := map[string]string{"a": "approved", "r": "rejected"}[parts[3]]
+		return normalizeApprovalCallback(parts[2], decision, actor, chatID, messageID)
 	}
-	return normalizeApprovalCallback(parts[2], parts[3], actor, chatID, messageID)
+	// Keep accepting pre-release card data so a gateway upgrade does not strand
+	// an already-visible approval card. New cards always use the compact form.
+	if len(parts) == 4 && parts[0] == "fractalbot" && parts[1] == "approval" {
+		return normalizeApprovalCallback(parts[2], parts[3], actor, chatID, messageID)
+	}
+	return ApprovalCallback{}, errors.New("not a FractalBot approval callback")
 }
 
 func telegramApprovalData(id, decision string) string {
-	return "fractalbot:approval:" + id + ":" + decision
+	short := map[string]string{"approved": "a", "rejected": "r"}[strings.ToLower(strings.TrimSpace(decision))]
+	return "fb:apr:" + strings.TrimSpace(id) + ":" + short
 }
 
 func normalizeApprovalCallback(id, decision, actor, chatID, messageID string) (ApprovalCallback, error) {

@@ -112,8 +112,8 @@ func (m *Manager) Register(channel Channel) error {
 // SendApprovalCard sends an interactive approval request through a supported
 // channel. It bypasses plain-text workers because the card payload needs the
 // native channel API, not a string fallback.
-func (m *Manager) SendApprovalCard(ctx context.Context, channelName, chatID string, card ApprovalCard) (string, error) {
-	channelName, err := m.approvalChannelName(channelName)
+func (m *Manager) SendApprovalCard(ctx context.Context, channelName, receiverID, chatID string, card ApprovalCard) (string, error) {
+	channelName, err := m.approvalChannelName(channelName, receiverID)
 	if err != nil {
 		return "", err
 	}
@@ -125,8 +125,8 @@ func (m *Manager) SendApprovalCard(ctx context.Context, channelName, chatID stri
 }
 
 // UpdateApprovalCard reflects a terminal decision in the channel UI.
-func (m *Manager) UpdateApprovalCard(ctx context.Context, channelName, chatID, messageID string, card ApprovalCard) error {
-	channelName, err := m.approvalChannelName(channelName)
+func (m *Manager) UpdateApprovalCard(ctx context.Context, channelName, receiverID, chatID, messageID string, card ApprovalCard) error {
+	channelName, err := m.approvalChannelName(channelName, receiverID)
 	if err != nil {
 		return err
 	}
@@ -137,23 +137,34 @@ func (m *Manager) UpdateApprovalCard(ctx context.Context, channelName, chatID, m
 	return sender.UpdateApprovalCard(ctx, chatID, messageID, card)
 }
 
-func (m *Manager) approvalChannelName(channelName string) (string, error) {
-	channelName = strings.ToLower(strings.TrimSpace(channelName))
-	switch channelName {
+func (m *Manager) approvalChannelName(channelName, receiverID string) (string, error) {
+	requested := strings.ToLower(strings.TrimSpace(channelName))
+	switch requested {
 	case "telegram":
-		return channelName, nil
+		return requested, nil
 	case "feishu":
-		// Approval requests do not carry a receiver App ID. When exactly one
-		// Feishu application is configured (including a named instance), it is
-		// unambiguous and safe to use it; multiple identities stay rejected.
-		if len(m.feishuByReceiver) == 1 {
-			for _, name := range m.feishuByReceiver {
-				return name, nil
-			}
-		}
-		return m.resolveFeishuOutboundChannel("")
+		return m.resolveFeishuOutboundChannel(receiverID)
 	default:
-		return "", fmt.Errorf("approval cards currently support feishu or telegram, got %q", channelName)
+		// Config names use feishu.<name>; channel registration uses feishu/<name>.
+		// Accept both spellings, but always require the actual App ID so a
+		// similarly named bot cannot receive a card by accident.
+		if strings.HasPrefix(requested, "feishu.") {
+			requested = "feishu/" + strings.TrimPrefix(requested, "feishu.")
+		}
+		if !strings.HasPrefix(requested, "feishu/") {
+			return "", fmt.Errorf("approval cards currently support feishu or telegram, got %q", channelName)
+		}
+		if strings.TrimSpace(receiverID) == "" {
+			return "", errors.New("feishu receiver_id is required for a named Feishu bot")
+		}
+		resolved, err := m.resolveFeishuOutboundChannel(receiverID)
+		if err != nil {
+			return "", err
+		}
+		if !strings.EqualFold(requested, resolved) {
+			return "", errors.New("feishu receiver_id does not match the requested bot")
+		}
+		return resolved, nil
 	}
 }
 

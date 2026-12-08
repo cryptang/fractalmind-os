@@ -74,7 +74,7 @@ func NewServer(cfg *configv2.Config, opts Options) (*Server, error) {
 	messageBus := bus.New(rt, channelManager, 64, 64)
 	messageBus.Start()
 	channelManager.SetHandler(messageBus)
-	approvalService := newApprovalService(cfg, managerApprovalTransport{manager: channelManager})
+	approvalService := newApprovalService(cfg, managerApprovalTransport{manager: channelManager}, rt)
 	channelManager.SetApprovalCallbackHandler(approvalService.HandleCallback)
 	timers, err := followup.Open(cfg.Paths().Timers())
 	if err != nil {

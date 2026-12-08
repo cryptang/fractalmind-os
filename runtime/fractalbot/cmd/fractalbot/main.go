@@ -321,6 +321,7 @@ func runApprovalCommand(ctx context.Context, cfg *configv2.Config, args []string
 		agent := fs.String("agent", "", "target agent to resume after a decision")
 		channel := fs.String("channel", "", "approval channel: feishu or telegram")
 		chatID := fs.String("chat-id", "", "target channel chat ID")
+		receiverID := fs.String("receiver-id", "", "Feishu receiver App ID for a named bot")
 		summary := fs.String("summary", "", "human-readable summary of the action requiring approval")
 		expiresIn := fs.Duration("expires-in", defaultApprovalLifetime, "approval lifetime (maximum 24h)")
 		if err := fs.Parse(args[1:]); err != nil {
@@ -334,7 +335,7 @@ func runApprovalCommand(ctx context.Context, cfg *configv2.Config, args []string
 			logger.Printf("--expires-in must be greater than zero and at most 24h")
 			return 1
 		}
-		result, err := approvalRequestFn(ctx, cfg, strings.TrimSpace(*agent), strings.TrimSpace(*channel), strings.TrimSpace(*chatID), strings.TrimSpace(*summary), int64(expiresIn.Seconds()))
+		result, err := approvalRequestFn(ctx, cfg, strings.TrimSpace(*agent), strings.TrimSpace(*channel), strings.TrimSpace(*chatID), strings.TrimSpace(*receiverID), strings.TrimSpace(*summary), int64(expiresIn.Seconds()))
 		if err != nil {
 			logger.Printf("failed to request approval: %v", err)
 			return 1
@@ -864,8 +865,8 @@ func gatewayApprovalEndpoint(cfg *configv2.Config, path string) string {
 	return gatewayAPIEndpoint(cfg, "/api/v1/approvals"+path)
 }
 
-func requestApprovalViaGatewayAPI(ctx context.Context, cfg *configv2.Config, agent, channel, chatID, summary string, expiresInSeconds int64) (approvalCLIResult, error) {
-	payload := map[string]any{"agent": agent, "channel": channel, "chat_id": chatID, "summary": summary, "expires_in_seconds": expiresInSeconds}
+func requestApprovalViaGatewayAPI(ctx context.Context, cfg *configv2.Config, agent, channel, chatID, receiverID, summary string, expiresInSeconds int64) (approvalCLIResult, error) {
+	payload := map[string]any{"agent": agent, "channel": channel, "chat_id": chatID, "receiver_id": receiverID, "summary": summary, "expires_in_seconds": expiresInSeconds}
 	return callApprovalGatewayAPI(ctx, cfg, http.MethodPost, "", payload)
 }
 

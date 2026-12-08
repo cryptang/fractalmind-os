@@ -656,14 +656,17 @@ func (b *TelegramBot) handleApprovalCallback(query *telegramCallbackQuery) {
 	}
 	if b.allowedChatsConfigured {
 		if _, ok := b.allowedChats[query.Message.Chat.ID]; !ok {
+			_ = b.answerCallbackQuery(b.ctx, query.ID, "Not authorized to approve")
 			return
 		}
 	}
 	if !b.userManager.Authorize(query.From.ID) {
+		_ = b.answerCallbackQuery(b.ctx, query.ID, "Not authorized to approve")
 		return
 	}
 	cb, err := ParseTelegramApprovalCallback(query.Data, strconv.FormatInt(query.From.ID, 10), strconv.FormatInt(query.Message.Chat.ID, 10), strconv.FormatInt(query.Message.MessageID, 10))
 	if err != nil {
+		_ = b.answerCallbackQuery(b.ctx, query.ID, "Invalid approval action")
 		return
 	}
 	cb.Channel = "telegram"

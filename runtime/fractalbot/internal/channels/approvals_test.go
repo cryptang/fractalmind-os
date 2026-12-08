@@ -2,6 +2,9 @@ package channels
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -12,6 +15,9 @@ func TestApprovalCardsAndCallbacks(t *testing.T) {
 	elements := feishu["elements"].([]any)
 	if len(elements) != 3 {
 		t.Fatalf("feishu elements=%#v", elements)
+	}
+	if content := elements[0].(map[string]any)["content"].(string); content != "**Approval required**\nDeploy production" {
+		t.Fatalf("Feishu markdown must contain a real newline, got %q", content)
 	}
 	feishuCB, err := ParseFeishuApprovalCallback(map[string]any{"approval_id": "apr_123", "decision": "approved"}, "ou_alice", "oc_chat", "om_msg")
 	if err != nil || feishuCB.Decision != "approved" || feishuCB.Actor != "ou_alice" || feishuCB.ChatID != "oc_chat" {
@@ -27,6 +33,15 @@ func TestApprovalCardsAndCallbacks(t *testing.T) {
 	}
 	if _, err := ParseTelegramApprovalCallback("wrong", "42", "123", "99"); err == nil {
 		t.Fatal("expected malformed callback error")
+	}
+	longID := "apr_0123456789abcdef0123456789abcdef"
+	compact := telegramApprovalData(longID, "approved")
+	if len(compact) > 64 {
+		t.Fatalf("Telegram callback exceeds 64 bytes: %d %q", len(compact), compact)
+	}
+	parsed, err := ParseTelegramApprovalCallback(compact, "42", "123", "99")
+	if err != nil || parsed.ApprovalID != longID || parsed.Decision != "approved" {
+		t.Fatalf("compact callback=%+v err=%v", parsed, err)
 	}
 }
 
@@ -53,9 +68,26 @@ func TestTelegramApprovalCallbackRoutesAuthorizedButton(t *testing.T) {
 	bot.handleUpdate(telegramUpdate{CallbackQuery: &telegramCallbackQuery{
 		From:    &TelegramUser{ID: 7},
 		Message: &TelegramMessage{MessageID: 99, Chat: &TelegramChat{ID: 42, Type: "private"}},
-		Data:    "fractalbot:approval:apr_123:rejected",
+		Data:    "fb:apr:apr_123:r",
 	}})
 	if got.Channel != "telegram" || got.ApprovalID != "apr_123" || got.Decision != "rejected" || got.Actor != "7" || got.ChatID != "42" {
 		t.Fatalf("callback=%+v", got)
+	}
+}
+
+func TestTelegramApprovalCallbackAnswersUnauthorizedAndMalformedButtons(t *testing.T) {
+	bot, err := NewTelegramBot("test-token", []int64{7}, 0, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var methods []string
+	bot.httpClient = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		methods = append(methods, req.URL.Path)
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"ok":true}`))}, nil
+	})}
+	bot.handleApprovalCallback(&telegramCallbackQuery{ID: "cb_bad", From: &TelegramUser{ID: 8}, Message: &TelegramMessage{MessageID: 1, Chat: &TelegramChat{ID: 42}}, Data: "bad"})
+	bot.handleApprovalCallback(&telegramCallbackQuery{ID: "cb_malformed", From: &TelegramUser{ID: 7}, Message: &TelegramMessage{MessageID: 1, Chat: &TelegramChat{ID: 42}}, Data: "bad"})
+	if len(methods) != 2 || !strings.HasSuffix(methods[0], "/answerCallbackQuery") || !strings.HasSuffix(methods[1], "/answerCallbackQuery") {
+		t.Fatalf("callback answers=%v", methods)
 	}
 }

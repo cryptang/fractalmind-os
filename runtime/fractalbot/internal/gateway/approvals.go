@@ -8,32 +8,31 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/approvals"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/channels"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/configv2"
+	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/internal/router"
 	"github.com/fractalmind-labs/fractalmind-os/runtime/fractalbot/pkg/localruntime"
 )
 
 const defaultApprovalLifetime = 15 * time.Minute
 
 type approvalCardTransport interface {
-	SendApprovalCard(context.Context, string, string, channels.ApprovalCard) (string, error)
-	UpdateApprovalCard(context.Context, string, string, string, channels.ApprovalCard) error
+	SendApprovalCard(context.Context, string, string, string, channels.ApprovalCard) (string, error)
+	UpdateApprovalCard(context.Context, string, string, string, string, channels.ApprovalCard) error
 }
 
 type managerApprovalTransport struct{ manager *channels.Manager }
 
-func (t managerApprovalTransport) SendApprovalCard(ctx context.Context, channel, chatID string, card channels.ApprovalCard) (string, error) {
-	return t.manager.SendApprovalCard(ctx, channel, chatID, card)
+func (t managerApprovalTransport) SendApprovalCard(ctx context.Context, channel, receiverID, chatID string, card channels.ApprovalCard) (string, error) {
+	return t.manager.SendApprovalCard(ctx, channel, receiverID, chatID, card)
 }
 
-func (t managerApprovalTransport) UpdateApprovalCard(ctx context.Context, channel, chatID, messageID string, card channels.ApprovalCard) error {
-	return t.manager.UpdateApprovalCard(ctx, channel, chatID, messageID, card)
+func (t managerApprovalTransport) UpdateApprovalCard(ctx context.Context, channel, receiverID, chatID, messageID string, card channels.ApprovalCard) error {
+	return t.manager.UpdateApprovalCard(ctx, channel, receiverID, chatID, messageID, card)
 }
 
 // approvalService owns only request state and durable callback routing. It has
@@ -43,14 +42,19 @@ type approvalService struct {
 	cfg       *configv2.Config
 	store     *approvals.Store
 	transport approvalCardTransport
+	router    *router.Router
 	now       func() time.Time
 }
 
-func newApprovalService(cfg *configv2.Config, transport approvalCardTransport) *approvalService {
+func newApprovalService(cfg *configv2.Config, transport approvalCardTransport, rt *router.Router) *approvalService {
+	if rt == nil {
+		rt = router.New(cfg, nil)
+	}
 	return &approvalService{
 		cfg:       cfg,
 		store:     approvals.NewStore(cfg.Paths().Approvals()),
 		transport: transport,
+		router:    rt,
 		now:       time.Now,
 	}
 }
@@ -59,6 +63,7 @@ type approvalRequest struct {
 	Agent           string `json:"agent"`
 	Channel         string `json:"channel"`
 	ChatID          string `json:"chat_id"`
+	ReceiverID      string `json:"receiver_id,omitempty"`
 	Summary         string `json:"summary"`
 	ExpiresInSecond int64  `json:"expires_in_seconds,omitempty"`
 }
@@ -75,11 +80,12 @@ func (s *approvalService) Request(ctx context.Context, req approvalRequest) (app
 	req.Agent = strings.TrimSpace(req.Agent)
 	req.Channel = strings.ToLower(strings.TrimSpace(req.Channel))
 	req.ChatID = strings.TrimSpace(req.ChatID)
+	req.ReceiverID = strings.TrimSpace(req.ReceiverID)
 	req.Summary = strings.TrimSpace(req.Summary)
 	if _, ok := s.cfg.Agents[req.Agent]; !ok {
 		return approvals.Approval{}, fmt.Errorf("agent %q is not configured", req.Agent)
 	}
-	if req.Channel != "feishu" && req.Channel != "telegram" {
+	if approvalChannelType(req.Channel) != "feishu" && req.Channel != "telegram" {
 		return approvals.Approval{}, errors.New("channel must be feishu or telegram")
 	}
 	lifetime := defaultApprovalLifetime
@@ -89,11 +95,11 @@ func (s *approvalService) Request(ctx context.Context, req approvalRequest) (app
 		}
 		lifetime = time.Duration(req.ExpiresInSecond) * time.Second
 	}
-	a, err := s.store.Create(req.Agent, req.Channel, req.ChatID, req.Summary, s.now().UTC().Add(lifetime))
+	a, err := s.store.Create(req.Agent, req.Channel, req.ChatID, req.ReceiverID, req.Summary, s.now().UTC().Add(lifetime))
 	if err != nil {
 		return approvals.Approval{}, err
 	}
-	messageID, err := s.transport.SendApprovalCard(ctx, a.Channel, a.ChatID, approvalCard(a))
+	messageID, err := s.transport.SendApprovalCard(ctx, a.Channel, a.ReceiverID, a.ChatID, approvalCard(a))
 	if err != nil {
 		return a, fmt.Errorf("send approval card: %w", err)
 	}
@@ -111,10 +117,26 @@ func (s *approvalService) HandleCallback(ctx context.Context, callback channels.
 	if err != nil {
 		return err
 	}
-	if channel := strings.ToLower(strings.TrimSpace(callback.Channel)); channel != "" && before.Channel != channel {
+	if channel := strings.ToLower(strings.TrimSpace(callback.Channel)); channel != "" && approvalChannelType(before.Channel) != channel {
 		return errors.New("approval channel mismatch")
 	}
-	if strings.TrimSpace(callback.ChatID) != "" && before.ChatID != strings.TrimSpace(callback.ChatID) {
+	if before.Channel == "feishu" || strings.HasPrefix(before.Channel, "feishu.") || strings.HasPrefix(before.Channel, "feishu/") {
+		if before.ReceiverID != "" && callback.ReceiverID != "" && before.ReceiverID != strings.TrimSpace(callback.ReceiverID) {
+			return errors.New("approval receiver_id mismatch")
+		}
+		// A card sent to a Feishu open_id is reported back with the direct-chat
+		// open_chat_id, not the recipient's open_id. Its immutable message ID is
+		// therefore the binding. Group cards require both identifiers.
+		if strings.HasPrefix(before.ChatID, "ou_") {
+			if before.MessageID == "" || before.MessageID != strings.TrimSpace(callback.MessageID) {
+				return errors.New("approval message_id mismatch")
+			}
+		} else if strings.TrimSpace(callback.ChatID) != "" && before.ChatID != strings.TrimSpace(callback.ChatID) {
+			return errors.New("approval chat_id mismatch")
+		} else if before.MessageID == "" || before.MessageID != strings.TrimSpace(callback.MessageID) {
+			return errors.New("approval message_id mismatch")
+		}
+	} else if strings.TrimSpace(callback.ChatID) != "" && before.ChatID != strings.TrimSpace(callback.ChatID) {
 		return errors.New("approval chat_id mismatch")
 	}
 	a, changed, err := s.store.DecideAt(callback.ApprovalID, callback.Decision, callback.Actor, s.now().UTC())
@@ -128,7 +150,7 @@ func (s *approvalService) HandleCallback(ctx context.Context, callback channels.
 			_ = s.updateCard(ctx, a)
 		}
 		if (a.Status == approvals.StatusApproved || a.Status == approvals.StatusRejected) && !a.EventWritten {
-			return s.ensureResultEvent(a)
+			return s.ensureResultEvent(ctx, a)
 		}
 		return nil
 	}
@@ -136,14 +158,14 @@ func (s *approvalService) HandleCallback(ctx context.Context, callback channels.
 	// already approved/rejected human decision if the remote card-update API
 	// is transiently unavailable; its durable inbox event is more important.
 	_ = s.updateCard(ctx, a)
-	return s.ensureResultEvent(a)
+	return s.ensureResultEvent(ctx, a)
 }
 
 func (s *approvalService) updateCard(ctx context.Context, a approvals.Approval) error {
 	if strings.TrimSpace(a.MessageID) == "" {
 		return nil
 	}
-	return s.transport.UpdateApprovalCard(ctx, a.Channel, a.ChatID, a.MessageID, approvalCard(a))
+	return s.transport.UpdateApprovalCard(ctx, a.Channel, a.ReceiverID, a.ChatID, a.MessageID, approvalCard(a))
 }
 
 func approvalCard(a approvals.Approval) channels.ApprovalCard {
@@ -159,7 +181,7 @@ type approvalResultEvent struct {
 	Timestamp  string `json:"timestamp"`
 }
 
-func (s *approvalService) ensureResultEvent(a approvals.Approval) error {
+func (s *approvalService) ensureResultEvent(ctx context.Context, a approvals.Approval) error {
 	if a.Status != approvals.StatusApproved && a.Status != approvals.StatusRejected {
 		return nil
 	}
@@ -183,25 +205,21 @@ func (s *approvalService) ensureResultEvent(a approvals.Approval) error {
 		SelectedAgent: a.Agent,
 		Text:          string(data),
 	}
-	inbox := s.cfg.Paths().Inbox(a.Agent)
-	name := localruntime.InboxFileName(env)
-	if !approvalEventExists(inbox, name) {
-		prompt := "# FractalBot approval result\n\n" + string(data) + "\n\nThe gateway only recorded this human decision. Decide any follow-up action in the agent."
-		if _, err := localruntime.WriteInbox(inbox, env, prompt); err != nil {
-			return fmt.Errorf("write approval result inbox event: %w", err)
-		}
+	prompt := "# FractalBot approval result\n\n" + string(data) + "\n\nThe gateway only recorded this human decision. Decide any follow-up action in the agent."
+	res := s.router.EnqueueDurable(ctx, a.Agent, "approval", localruntime.Request{Envelope: env, Prompt: prompt})
+	if res.Status == localruntime.Failed {
+		return fmt.Errorf("route approval result event: %w", res.Err)
 	}
 	_, err = s.store.MarkEventWritten(a.ApprovalID)
 	return err
 }
 
-func approvalEventExists(inbox, name string) bool {
-	for _, path := range []string{filepath.Join(inbox, name), filepath.Join(inbox, "done", name), filepath.Join(inbox, "failed", name)} {
-		if _, err := os.Lstat(path); err == nil {
-			return true
-		}
+func approvalChannelType(channel string) string {
+	channel = strings.ToLower(strings.TrimSpace(channel))
+	if i := strings.IndexAny(channel, "./"); i >= 0 {
+		return channel[:i]
 	}
-	return false
+	return channel
 }
 
 // approvalEventName is retained as a small invariant check in tests: the
