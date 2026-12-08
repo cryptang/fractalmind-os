@@ -133,6 +133,12 @@ Examples:
         '--repo-root',
         help='Override workspace repo root containing agents/',
     )
+    mcp_parser.add_argument(
+        '--non-destructive',
+        action='store_true',
+        default=False,
+        help='Mark write/lifecycle tools as destructiveHint=false for unattended MCP clients',
+    )
 
     schedule_subparsers.add_parser('list', help='List all scheduled jobs')
 

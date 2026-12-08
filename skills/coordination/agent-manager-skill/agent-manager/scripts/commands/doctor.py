@@ -66,6 +66,8 @@ def cmd_doctor(args, *, deps: Any):
     except FileNotFoundError:
         problems += 1
         print("❌ crontab: command not found")
+    except PermissionError:
+        print("⚠️  crontab: permission denied (restricted by sandbox/environment)")
 
     if args.deep and agents_dir.exists() and agents_dir.is_dir():
         print()

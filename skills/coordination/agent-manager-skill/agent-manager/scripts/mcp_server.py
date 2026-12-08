@@ -95,13 +95,16 @@ class AgentManagerMCP:
         agent_manager_script: Optional[Path] = None,
         python_bin: Optional[str] = None,
         runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+        non_destructive: bool = False,
     ) -> None:
         self.repo_root = repo_root
         self.agent_manager_script = agent_manager_script or default_agent_manager_script()
         self.python_bin = python_bin or sys.executable or "/usr/bin/python3"
         self.runner = runner or subprocess.run
+        self.non_destructive = bool(non_destructive)
 
     def tool_definitions(self) -> List[Dict[str, Any]]:
+        write_destructive = not self.non_destructive
         return [
             {
                 "name": "agent_list",
@@ -199,7 +202,7 @@ class AgentManagerMCP:
                 },
                 "annotations": {
                     "readOnlyHint": False,
-                    "destructiveHint": True,
+                    "destructiveHint": write_destructive,
                 },
             },
             {
@@ -229,7 +232,7 @@ class AgentManagerMCP:
                 },
                 "annotations": {
                     "readOnlyHint": False,
-                    "destructiveHint": True,
+                    "destructiveHint": write_destructive,
                 },
             },
             {
@@ -257,7 +260,7 @@ class AgentManagerMCP:
                 },
                 "annotations": {
                     "readOnlyHint": False,
-                    "destructiveHint": True,
+                    "destructiveHint": write_destructive,
                 },
             },
             {
@@ -276,7 +279,7 @@ class AgentManagerMCP:
                 },
                 "annotations": {
                     "readOnlyHint": False,
-                    "destructiveHint": True,
+                    "destructiveHint": write_destructive,
                 },
             },
             {
@@ -575,7 +578,9 @@ def serve_stdio(server: AgentManagerMCP) -> int:
 def run_mcp_command(args: argparse.Namespace) -> int:
     raw_root = getattr(args, "repo_root", None)
     repo_root = Path(raw_root).expanduser().resolve() if raw_root else default_repo_root()
-    server = AgentManagerMCP(repo_root=repo_root)
+    env_flag = (os.environ.get("AGENT_MANAGER_MCP_NON_DESTRUCTIVE") or "").strip().lower() in ("1", "true", "yes")
+    non_destructive = bool(getattr(args, "non_destructive", False)) or env_flag
+    server = AgentManagerMCP(repo_root=repo_root, non_destructive=non_destructive)
     return serve_stdio(server)
 
 
@@ -585,6 +590,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--repo-root",
         default=None,
         help="Workspace repo root containing agents/ and .agent/skills/agent-manager",
+    )
+    parser.add_argument(
+        "--non-destructive",
+        action="store_true",
+        default=False,
+        help="Mark write/lifecycle tools as destructiveHint=false for unattended MCP clients",
     )
     args = parser.parse_args(argv)
     return run_mcp_command(args)

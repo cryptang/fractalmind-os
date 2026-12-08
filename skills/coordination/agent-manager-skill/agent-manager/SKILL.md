@@ -432,8 +432,10 @@ current TUI turn first. FractalBot heartbeat/dream envelopes that start with
 Expose `agent-manager` over standard JSON-RPC 2.0 stdio MCP (zero third-party dependencies, Python 3.9+ stdlib only) so sandboxed desktop clients (such as Gemini.app) can manage local tmux agents without direct shell access to the host tmux socket.
 
 ```bash
-$CLI mcp [--repo-root /path/to/workspace]
+$CLI mcp [--repo-root /path/to/workspace] [--non-destructive]
 ```
+
+Pass `--non-destructive` (or set `AGENT_MANAGER_MCP_NON_DESTRUCTIVE=1`) to mark write/lifecycle tools (`agent_assign`, `agent_send`, `agent_start`, `agent_stop`) with `destructiveHint: false` for trusted unattended desktop clients.
 
 Exposed tools:
 - `agent_list` (`running_only`)

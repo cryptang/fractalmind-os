@@ -45,9 +45,10 @@ class AgentManagerMCPTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_cli_parser_and_registry_support_mcp(self) -> None:
-        args = create_parser().parse_args(["mcp", "--repo-root", "/tmp/work"])
+        args = create_parser().parse_args(["mcp", "--repo-root", "/tmp/work", "--non-destructive"])
         self.assertEqual(args.command, "mcp")
         self.assertEqual(args.repo_root, "/tmp/work")
+        self.assertTrue(args.non_destructive)
 
         dummy = lambda a: 0  # noqa: E731
         handlers = get_command_handlers(
@@ -96,7 +97,8 @@ class AgentManagerMCPTests(unittest.TestCase):
         )
 
         list_resp = srv.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
-        tool_names = [t["name"] for t in list_resp["result"]["tools"]]
+        tools = list_resp["result"]["tools"]
+        tool_names = [t["name"] for t in tools]
         self.assertEqual(
             tool_names,
             [
@@ -110,6 +112,19 @@ class AgentManagerMCPTests(unittest.TestCase):
                 "agent_doctor",
             ],
         )
+        hints_default = {t["name"]: t["annotations"]["destructiveHint"] for t in tools}
+        self.assertTrue(hints_default["agent_assign"])
+        self.assertTrue(hints_default["agent_stop"])
+        self.assertFalse(hints_default["agent_list"])
+
+        srv_nd = mcp_server.AgentManagerMCP(
+            repo_root=self.repo_root,
+            agent_manager_script=self.script,
+            runner=FakeRunner(),
+            non_destructive=True,
+        )
+        tools_nd = srv_nd.handle_request({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})["result"]["tools"]
+        self.assertTrue(all(t["annotations"]["destructiveHint"] is False for t in tools_nd))
 
     def test_agent_list_status_and_monitor(self) -> None:
         runner = FakeRunner(stdout="Running neon-1\n")
