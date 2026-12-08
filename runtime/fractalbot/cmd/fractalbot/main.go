@@ -91,6 +91,23 @@ func isSVGPath(path string) bool {
 	return strings.EqualFold(filepath.Ext(path), ".svg")
 }
 
+const (
+	// gatewayTextRequestTimeout keeps the existing fast failure for normal
+	// low-latency text replies.
+	gatewayTextRequestTimeout = 10 * time.Second
+	// gatewayImageRequestTimeout covers the sequential Feishu token, image
+	// upload, and image-message requests. A 10s whole-request deadline can
+	// cancel a healthy upload before the gateway returns a response.
+	gatewayImageRequestTimeout = 45 * time.Second
+)
+
+func gatewayMessageRequestTimeout(images []string) time.Duration {
+	if len(images) > 0 {
+		return gatewayImageRequestTimeout
+	}
+	return gatewayTextRequestTimeout
+}
+
 const exitCodeRestartRequested = 75
 
 const defaultApprovalLifetime = 15 * time.Minute
@@ -828,7 +845,7 @@ func postGatewayMessage(ctx context.Context, cfg *configv2.Config, channel strin
 	// Bypass HTTP_PROXY/HTTPS_PROXY for loopback gateway API requests.
 	client := &http.Client{
 		Transport: &http.Transport{Proxy: nil},
-		Timeout:   10 * time.Second,
+		Timeout:   gatewayMessageRequestTimeout(images),
 	}
 	response, err := client.Do(request)
 	if err != nil {

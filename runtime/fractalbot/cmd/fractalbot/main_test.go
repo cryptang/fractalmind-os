@@ -707,6 +707,18 @@ func TestSendMessageWithReceiverViaGatewayAPIForwardsReceiverIdentity(t *testing
 	}
 }
 
+func TestGatewayMessageRequestTimeout(t *testing.T) {
+	if got := gatewayMessageRequestTimeout(nil); got != gatewayTextRequestTimeout {
+		t.Fatalf("text-only timeout = %s, want %s", got, gatewayTextRequestTimeout)
+	}
+	if got := gatewayMessageRequestTimeout([]string{"/tmp/diagram.png"}); got != gatewayImageRequestTimeout {
+		t.Fatalf("image timeout = %s, want %s", got, gatewayImageRequestTimeout)
+	}
+	if gatewayImageRequestTimeout <= gatewayTextRequestTimeout {
+		t.Fatalf("image timeout (%s) must exceed text timeout (%s)", gatewayImageRequestTimeout, gatewayTextRequestTimeout)
+	}
+}
+
 func TestRunFileDownload(t *testing.T) {
 	configPath := writeMinimalConfig(t)
 	original := fileDownloadFn
