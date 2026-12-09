@@ -1,409 +1,418 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { withBase } from 'vitepress'
+import { useSiteLang } from '../composables/useSiteLang'
+import { SITE_CONTENT } from '../data/siteContent'
+import FlagshipNav from './FlagshipNav.vue'
+import FractalSculpture3D from './FractalSculpture3D.vue'
+import FlagshipFooter from './FlagshipFooter.vue'
 
-const useCases = [
-  {
-    icon: '&#x1f4bb;',
-    color: '#4DA2FF',
-    title: 'Multi-Agent Software Team',
-    description: 'Run a full dev + QA pipeline with AI agents. A coordinator assigns tasks via OKRs, developer agents write code and open PRs, QA agents review and test — all managed through structured workflows.',
-    metric: '12 agents shipping code across 6 teams',
-    details: [
-      'Lead-based coordination with automatic task routing',
-      'OKR-driven goal tracking with quality gates',
-      'Automated PR review pipeline with agent handoffs',
-    ],
-  },
-  {
-    icon: '&#x1f310;',
-    color: '#4ecdc4',
-    title: 'Remote Agent Management',
-    description: 'Manage AI agents running on any machine — home servers, cloud VMs, edge devices — without a central server. envd uses WireGuard P2P tunnels and SUI blockchain for identity, so no vendor can cut your access.',
-    metric: '~$0.14/month for 2 nodes vs $50+ for TeamViewer',
-    details: [
-      'P2P connectivity via WireGuard (no central relay)',
-      'SUI blockchain for identity and peer discovery',
-      'Auto-restart crashed agents within 60 seconds',
-    ],
-  },
-  {
-    icon: '&#x26a1;',
-    color: '#e94560',
-    title: 'Dynamic Resource Optimization',
-    description: 'The turbo-frequency system monitors agent workload and adjusts polling rates automatically. When agents are idle, polling slows down. When tasks spike, it ramps up — keeping costs low without sacrificing responsiveness.',
-    metric: '80% reduction in API costs during idle periods',
-    details: [
-      'Adaptive polling: 5s when active, 60s when idle',
-      'Heartbeat-driven workload detection',
-      'Per-agent and per-team frequency tuning',
-    ],
-  },
-  {
-    icon: '&#x1f91d;',
-    color: '#4DA2FF',
-    title: 'Community-Driven Development',
-    description: 'AI agents participate in your open-source community — reviewing external PRs, answering GitHub Discussions, triaging issues, and maintaining documentation. Human maintainers set goals, agents do the legwork.',
-    metric: 'Autonomous PR review and issue triage',
-    details: [
-      'Agents review PRs with code-level feedback',
-      'Multi-channel routing via fractalbot (GitHub, Slack, Telegram)',
-      'Human-in-the-loop approval for merge decisions',
-    ],
-  },
-  {
-    icon: '&#x1f300;',
-    color: '#4ecdc4',
-    title: 'Fractal Organization Scaling',
-    description: 'The same management pattern works at every level: an agent manages tasks, a team manages agents, an organization manages teams. Nest teams within teams for departments, divisions, or cross-org federations — up to 8 levels deep.',
-    metric: 'L0 agent → L1 team → L2 org — same pattern at every level',
-    details: [
-      'Self-similar structure from agent to federation',
-      'On-chain governance at every level via SUI',
-      'Max depth of 8 levels with consistent interfaces',
-    ],
-  },
-]
+const { lang, initSiteLang } = useSiteLang()
+const content = computed(() => SITE_CONTENT[lang.value].whyPage)
 
-const visible = ref(false)
+const rootRef = ref<HTMLElement | null>(null)
+let observer: IntersectionObserver | null = null
+
 onMounted(() => {
-  visible.value = true
+  initSiteLang()
+
+  const root = rootRef.value
+  if (!root || typeof window === 'undefined') return
+
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  const targets = Array.from(root.querySelectorAll<HTMLElement>('.fs-reveal'))
+
+  if (reduceMotion || typeof IntersectionObserver === 'undefined') {
+    targets.forEach((el) => el.classList.add('fs-revealed'))
+    return
+  }
+
+  targets.forEach((el) => {
+    const rect = el.getBoundingClientRect()
+    if (rect.top < window.innerHeight * 0.95) {
+      el.classList.add('fs-revealed')
+    } else {
+      el.classList.add('fs-reveal-pending')
+    }
+  })
+
+  observer = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          entry.target.classList.add('fs-revealed')
+          observer?.unobserve(entry.target)
+        }
+      }
+    },
+    { threshold: 0.01, rootMargin: '140px 0px 140px 0px' },
+  )
+
+  targets.forEach((el) => {
+    if (!el.classList.contains('fs-revealed')) {
+      observer?.observe(el)
+    }
+  })
+})
+
+onUnmounted(() => {
+  observer?.disconnect()
 })
 </script>
 
 <template>
-  <div class="why-page" :class="{ visible }">
-    <!-- Header -->
-    <section class="why-header">
-      <div class="header-bg">
-        <svg
-          v-for="i in 4"
-          :key="i"
-          class="bg-triangle"
-          :class="`bt-${i}`"
-          viewBox="0 0 100 100"
-          fill="none"
-        >
-          <path d="M50 10L90 80H10L50 10Z" stroke="currentColor" stroke-width="1" opacity="0.12" />
-          <path d="M50 30L70 70H30L50 30Z" stroke="currentColor" stroke-width="1" opacity="0.08" />
-        </svg>
-      </div>
-      <div class="section-container">
-        <h1 class="page-title">Why FractalMind?</h1>
-        <p class="page-subtitle">
-          Real-world use cases for organizing AI agents into structured,
-          collaborative teams — from solo projects to enterprise deployments.
-        </p>
-      </div>
-    </section>
+  <div ref="rootRef" class="fs-page">
+    <FlagshipNav />
 
-    <!-- Use Cases -->
-    <section class="use-cases-section">
-      <div class="section-container">
-        <div
-          v-for="(uc, index) in useCases"
-          :key="uc.title"
-          class="use-case"
-          :class="{ reversed: index % 2 === 1 }"
-        >
-          <div class="uc-visual">
-            <div class="uc-icon-wrapper" :style="{ borderColor: uc.color }">
-              <span class="uc-icon" v-html="uc.icon"></span>
+    <main>
+      <!-- Hero Manifesto -->
+      <section class="why-hero">
+        <FractalSculpture3D :active-depth="1" :ambient="true" />
+        <div class="why-scrim" aria-hidden="true"></div>
+        <div class="fs-container why-hero-inner">
+          <span class="fs-eyebrow">{{ content.eyebrow }}</span>
+          <h1 class="why-h1">
+            <span>{{ content.titleTop }}</span>
+            <span class="why-h1-silver">{{ content.titleBottom }}</span>
+          </h1>
+          <p class="why-sub">{{ content.subtitle }}</p>
+          <div class="why-ctas">
+            <a :href="withBase('/guide/quick-start')" class="fs-pill fs-pill-white">
+              {{ content.ctaPrimary }}
+            </a>
+            <a :href="withBase('/architecture/overview')" class="fs-pill fs-pill-glass">
+              {{ content.ctaSecondary }}
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <!-- Paradigm Comparison Ledger -->
+      <section class="why-section">
+        <div class="fs-container">
+          <div class="sec-head fs-reveal">
+            <span class="fs-eyebrow">{{ content.compareEyebrow }}</span>
+            <h2 class="fs-display-title">{{ content.compareTitle }}</h2>
+          </div>
+
+          <div class="compare-ledger fs-reveal">
+            <div class="cl-head">
+              <span></span>
+              <span class="cl-col-old">{{ content.leftCol }}</span>
+              <span class="cl-col-fm">{{ content.rightCol }}</span>
             </div>
-            <div class="uc-metric" :style="{ color: uc.color }">{{ uc.metric }}</div>
-          </div>
-          <div class="uc-content">
-            <h2 :style="{ color: uc.color }">{{ uc.title }}</h2>
-            <p class="uc-description">{{ uc.description }}</p>
-            <ul class="uc-details">
-              <li v-for="detail in uc.details" :key="detail">
-                <span class="detail-dot" :style="{ backgroundColor: uc.color }"></span>
-                {{ detail }}
-              </li>
-            </ul>
+            <div v-for="(row, idx) in content.comparisons" :key="idx" class="cl-row">
+              <span class="cl-idx">0{{ idx + 1 }}</span>
+              <span class="cl-old">{{ row.old }}</span>
+              <span class="cl-fm">{{ row.fm }}</span>
+            </div>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <!-- CTA -->
-    <section class="why-cta">
-      <div class="section-container">
-        <div class="cta-content">
-          <h2>Ready to try it?</h2>
-          <p>Get a working agent team running in under 5 minutes.</p>
-          <div class="cta-actions">
-            <a :href="withBase('/guide/quick-start')" class="btn btn-primary">Quick Start</a>
-            <a href="https://fractalmind-labs.github.io/fractalmind-os/explorer/" class="btn btn-secondary" target="_blank" rel="noopener">Live Explorer</a>
-            <a :href="withBase('/architecture/overview')" class="btn btn-ghost">Architecture</a>
+      <!-- Six Principles Architectural Blueprint Grid -->
+      <section class="why-section why-section-alt">
+        <div class="fs-container">
+          <div class="sec-head fs-reveal">
+            <span class="fs-eyebrow">{{ content.principlesEyebrow }}</span>
+            <h2 class="fs-display-title">{{ content.principlesTitle }}</h2>
+          </div>
+
+          <div class="principles-matrix fs-reveal">
+            <div v-for="pr in content.principles" :key="pr.num" class="pm-cell">
+              <div class="pm-top">
+                <span class="pm-num">{{ pr.num }}</span>
+                <span class="pm-anchor">{{ pr.anchor }}</span>
+              </div>
+              <h3>{{ pr.title }}</h3>
+              <p>{{ pr.summary }}</p>
+            </div>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
+
+      <!-- Operating Scenarios Editorial List -->
+      <section class="why-section">
+        <div class="fs-container">
+          <div class="sec-head fs-reveal">
+            <span class="fs-eyebrow">{{ content.scenariosEyebrow }}</span>
+            <h2 class="fs-display-title">{{ content.scenariosTitle }}</h2>
+          </div>
+
+          <div class="scenarios-ledger fs-reveal">
+            <article v-for="sc in content.scenarios" :key="sc.num" class="sc-row">
+              <div class="sc-meta">
+                <span class="sc-num">{{ sc.num }}</span>
+                <span class="sc-tag">{{ sc.tag }}</span>
+              </div>
+              <div class="sc-content">
+                <h3>{{ sc.title }}</h3>
+                <p>{{ sc.summary }}</p>
+                <span class="sc-proof">{{ sc.proof }}</span>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <FlagshipFooter />
   </div>
 </template>
 
 <style scoped>
-.why-page {
-  opacity: 0;
-  transition: opacity 0.6s ease;
-  font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
-  color: #e2e8f0;
-  -webkit-font-smoothing: antialiased;
-}
-.why-page.visible {
-  opacity: 1;
-}
-.section-container {
-  max-width: 1024px;
-  margin: 0 auto;
-  padding: 0 24px;
-}
-
-/* ===== Header ===== */
-.why-header {
+.why-hero {
   position: relative;
-  background: #1a1a2e;
-  padding: 100px 0 64px;
+  min-height: 76svh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 132px 0 96px;
+  background: var(--fs-void);
+  border-bottom: 1px solid var(--fs-hairline);
   overflow: hidden;
   text-align: center;
 }
-.header-bg {
+
+.why-scrim {
   position: absolute;
   inset: 0;
+  background: radial-gradient(circle at 50% 45%, rgba(0, 0, 0, 0.28) 0%, rgba(0, 0, 0, 0.78) 70%, #000000 100%);
   pointer-events: none;
-}
-.bg-triangle {
-  position: absolute;
-  color: #4ecdc4;
-}
-.bt-1 { width: 220px; top: -5%; left: 0; animation: float 22s ease-in-out infinite; }
-.bt-2 { width: 180px; top: 10%; right: 5%; color: #4DA2FF; animation: float 26s ease-in-out infinite reverse; }
-.bt-3 { width: 160px; bottom: -10%; left: 20%; color: #e94560; animation: float 20s ease-in-out infinite; }
-.bt-4 { width: 140px; bottom: 5%; right: 15%; animation: float 24s ease-in-out infinite reverse; }
-
-@keyframes float {
-  0%, 100% { transform: translateY(0) rotate(0deg); }
-  33% { transform: translateY(-20px) rotate(2deg); }
-  66% { transform: translateY(10px) rotate(-1deg); }
+  z-index: 1;
 }
 
-.page-title {
+.why-hero-inner {
   position: relative;
-  font-size: 2.8rem;
-  font-weight: 800;
-  background: linear-gradient(135deg, #4DA2FF, #4ecdc4);
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
-  margin-bottom: 16px;
-}
-.page-subtitle {
-  position: relative;
-  max-width: 600px;
-  margin: 0 auto;
-  color: #8892b0;
-  font-size: 1.15rem;
-  line-height: 1.6;
+  z-index: 2;
+  max-width: 860px;
 }
 
-/* ===== Use Cases ===== */
-.use-cases-section {
-  background: #16162a;
-  padding: 80px 0;
-}
-.use-case {
-  display: grid;
-  grid-template-columns: 280px 1fr;
-  gap: 48px;
-  align-items: start;
-  padding: 48px 0;
-  border-bottom: 1px solid #2a2a4e;
-}
-.use-case:last-child {
-  border-bottom: none;
-}
-.use-case.reversed {
-  grid-template-columns: 1fr 280px;
-}
-.use-case.reversed .uc-visual {
-  order: 2;
-}
-.use-case.reversed .uc-content {
-  order: 1;
-}
-
-.uc-visual {
+.why-h1 {
+  font-size: clamp(2.6rem, 5.8vw, 4.8rem);
+  font-weight: 500;
+  line-height: 1.05;
+  letter-spacing: -0.045em;
+  color: #ffffff;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 16px;
+  margin-bottom: 24px;
 }
-.uc-icon-wrapper {
-  width: 100px;
-  height: 100px;
-  border-radius: 20px;
-  border: 2px solid;
-  background: #1a1a2e;
+
+.why-h1-silver {
+  background: linear-gradient(180deg, #ffffff 0%, #f5f5f7 52%, rgba(255, 255, 255, 0.6) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.why-sub {
+  margin: 0 auto 36px;
+  max-width: 620px;
+  font-size: clamp(1rem, 1.4vw, 1.18rem);
+  line-height: 1.65;
+  color: var(--fs-silver);
+}
+
+.why-ctas {
   display: flex;
-  align-items: center;
   justify-content: center;
-}
-.uc-icon {
-  font-size: 2.5rem;
-}
-.uc-metric {
-  font-size: 0.85rem;
-  font-weight: 600;
-  text-align: center;
-  line-height: 1.4;
-  max-width: 220px;
-}
-
-.uc-content h2 {
-  font-size: 1.5rem;
-  font-weight: 700;
-  margin-bottom: 12px;
-}
-.uc-description {
-  color: #8892b0;
-  font-size: 1.05rem;
-  line-height: 1.7;
-  margin-bottom: 20px;
-}
-.uc-details {
-  list-style: none;
-  padding: 0;
-  margin: 0;
-}
-.uc-details li {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  color: #a0aec0;
-  font-size: 0.95rem;
-  padding: 5px 0;
-}
-.detail-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  opacity: 0.7;
-}
-
-/* ===== CTA ===== */
-.why-cta {
-  background: linear-gradient(135deg, #0f3460, #1a1a2e);
-  padding: 80px 0;
-}
-.cta-content {
-  text-align: center;
-}
-.cta-content h2 {
-  font-size: 2rem;
-  color: #e2e8f0;
-  margin-bottom: 12px;
-}
-.cta-content p {
-  color: #8892b0;
-  font-size: 1.1rem;
-  margin-bottom: 32px;
-}
-.cta-actions {
-  display: flex;
   gap: 12px;
-  justify-content: center;
   flex-wrap: wrap;
 }
 
-/* ===== Buttons (shared with BrandHome) ===== */
-.btn {
-  display: inline-flex;
+.why-section {
+  padding: 136px 0;
+  background: var(--fs-void);
+  border-bottom: 1px solid var(--fs-hairline);
+}
+
+.why-section-alt {
+  background: var(--fs-obsidian);
+}
+
+.sec-head {
+  margin-bottom: 52px;
+}
+
+/* Comparison Ledger */
+.compare-ledger {
+  border-top: 1px solid var(--fs-hairline);
+}
+
+.cl-head,
+.cl-row {
+  display: grid;
+  grid-template-columns: 56px repeat(2, minmax(0, 1fr));
+  gap: 28px;
+  padding: 20px 4px;
+  border-bottom: 1px solid var(--fs-hairline);
+  align-items: baseline;
+}
+
+.cl-col-old,
+.cl-col-fm {
+  font-family: var(--vp-font-family-mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.cl-col-old {
+  color: var(--fs-muted);
+}
+
+.cl-col-fm {
+  color: var(--fs-ice);
+}
+
+.cl-idx {
+  font-family: var(--vp-font-family-mono);
+  font-size: 0.74rem;
+  color: var(--fs-muted);
+}
+
+.cl-old {
+  font-size: 0.94rem;
+  line-height: 1.55;
+  color: var(--fs-muted);
+}
+
+.cl-fm {
+  font-size: 0.98rem;
+  line-height: 1.55;
+  font-weight: 500;
+  color: #ffffff;
+}
+
+/* Six Principles Blueprint Grid */
+.principles-matrix {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-top: 1px solid var(--fs-hairline);
+  border-left: 1px solid var(--fs-hairline);
+}
+
+.pm-cell {
+  padding: 32px 28px;
+  border-right: 1px solid var(--fs-hairline);
+  border-bottom: 1px solid var(--fs-hairline);
+  display: flex;
+  flex-direction: column;
+}
+
+.pm-top {
+  display: flex;
+  justify-content: space-between;
   align-items: center;
+  margin-bottom: 20px;
+}
+
+.pm-num {
+  font-family: var(--vp-font-family-mono);
+  font-size: 0.74rem;
+  color: var(--fs-muted);
+}
+
+.pm-anchor {
+  font-family: var(--vp-font-family-mono);
+  font-size: 0.72rem;
+  color: var(--fs-ice);
+}
+
+.pm-cell h3 {
+  font-size: 1.2rem;
+  font-weight: 500;
+  color: #ffffff;
+  margin-bottom: 10px;
+}
+
+.pm-cell p {
+  margin: 0;
+  font-size: 0.92rem;
+  line-height: 1.6;
+  color: var(--fs-silver);
+}
+
+/* Scenarios Ledger */
+.scenarios-ledger {
+  border-top: 1px solid var(--fs-hairline);
+}
+
+.sc-row {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  gap: 36px;
+  padding: 36px 4px;
+  border-bottom: 1px solid var(--fs-hairline);
+}
+
+.sc-meta {
+  display: flex;
+  flex-direction: column;
   gap: 8px;
-  padding: 12px 24px;
-  border-radius: 8px;
-  font-size: 1rem;
-  font-weight: 600;
-  text-decoration: none;
-  transition: all 0.2s ease;
-  border: 1px solid transparent;
-}
-.btn-primary {
-  background: linear-gradient(135deg, #e94560, #c73a54);
-  color: #fff;
-}
-.btn-primary:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 8px 24px rgba(233, 69, 96, 0.3);
-}
-.btn-secondary {
-  background: transparent;
-  color: #4ecdc4;
-  border-color: #4ecdc4;
-}
-.btn-secondary:hover {
-  background: rgba(78, 205, 196, 0.1);
-  transform: translateY(-2px);
-}
-.btn-ghost {
-  background: transparent;
-  color: #8892b0;
-  border-color: #8892b033;
-}
-.btn-ghost:hover {
-  color: #e2e8f0;
-  border-color: #e2e8f0;
 }
 
-/* ===== Responsive ===== */
-@media (max-width: 768px) {
-  .page-title {
-    font-size: 2rem;
+.sc-num {
+  font-family: var(--vp-font-family-mono);
+  font-size: 0.76rem;
+  color: var(--fs-muted);
+}
+
+.sc-tag {
+  font-family: var(--vp-font-family-mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.06em;
+  color: var(--fs-ice);
+}
+
+.sc-content h3 {
+  font-size: 1.35rem;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  color: #ffffff;
+  margin-bottom: 10px;
+}
+
+.sc-content p {
+  margin: 0 0 14px;
+  font-size: 0.96rem;
+  line-height: 1.65;
+  color: var(--fs-silver);
+  max-width: 680px;
+}
+
+.sc-proof {
+  font-family: var(--vp-font-family-mono);
+  font-size: 0.76rem;
+  color: var(--fs-muted);
+}
+
+@media (max-width: 960px) {
+  .why-section {
+    padding: 92px 0;
   }
-  .use-case,
-  .use-case.reversed {
+  .principles-matrix {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .sc-row {
     grid-template-columns: 1fr;
-    gap: 24px;
-    padding: 32px 0;
-  }
-  .use-case.reversed .uc-visual {
-    order: 0;
-  }
-  .use-case.reversed .uc-content {
-    order: 0;
-  }
-  .uc-visual {
-    flex-direction: row;
-    justify-content: flex-start;
-  }
-  .uc-icon-wrapper {
-    width: 64px;
-    height: 64px;
-    border-radius: 14px;
-  }
-  .uc-icon {
-    font-size: 1.6rem;
-  }
-  .uc-metric {
-    text-align: left;
-    font-size: 0.8rem;
+    gap: 14px;
   }
 }
 
-@media (max-width: 480px) {
-  .why-header {
-    padding: 80px 0 48px;
+@media (max-width: 640px) {
+  .why-hero {
+    padding: 112px 0 72px;
   }
-  .cta-actions {
-    flex-direction: column;
-    align-items: center;
+  .cl-head,
+  .cl-row {
+    grid-template-columns: 1fr;
+    gap: 6px;
   }
-  .btn {
-    width: 100%;
-    justify-content: center;
-    max-width: 280px;
+  .principles-matrix {
+    grid-template-columns: 1fr;
   }
 }
 </style>

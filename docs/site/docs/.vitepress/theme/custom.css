@@ -1,40 +1,247 @@
-/* FractalMind AI — Custom Theme Overrides */
+/* FractalMind AI — Spatial Cinema Design System & Docs Theme Alignment */
 
 :root {
-  --vp-c-brand-1: #4DA2FF;
-  --vp-c-brand-2: #4ecdc4;
-  --vp-c-brand-3: #e94560;
-  --vp-c-bg: #1a1a2e;
+  /* VitePress Docs Light Mode (Clean Alabaster) */
+  --vp-c-bg: #fafafa;
+  --vp-c-bg-alt: #f4f4f5;
+  --vp-c-bg-elv: #ffffff;
+  --vp-c-bg-soft: #f4f4f5;
+  --vp-c-brand-1: #09090b;
+  --vp-c-brand-2: #27272a;
+  --vp-c-brand-3: #3f3f46;
+  --vp-c-brand-soft: rgba(9, 9, 11, 0.08);
+  --vp-c-divider: #e4e4e7;
+  --vp-c-gutter: #e4e4e7;
+  --vp-c-text-1: #09090b;
+  --vp-c-text-2: #3f3f46;
+  --vp-c-text-3: #71717a;
+
+  --vp-font-family-base:
+    'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text',
+    'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei',
+    sans-serif;
+  --vp-font-family-mono:
+    'JetBrains Mono', ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas,
+    monospace;
+
+  /* Flagship Spatial Cinema Tokens (Always Obsidian Void) */
+  --fs-void: #000000;
+  --fs-obsidian: #050507;
+  --fs-elevated: #0b0b0f;
+  --fs-glass: rgba(255, 255, 255, 0.035);
+  --fs-glass-hover: rgba(255, 255, 255, 0.065);
+  --fs-hairline: rgba(255, 255, 255, 0.08);
+  --fs-hairline-strong: rgba(255, 255, 255, 0.16);
+  --fs-specular: rgba(255, 255, 255, 0.24);
+  --fs-ink: #f5f5f7;
+  --fs-silver: #a1a1aa;
+  --fs-muted: #6e6e73;
+  --fs-ice: #7dd3fc;
+  --fs-ice-soft: rgba(125, 211, 252, 0.12);
+  --fs-ok: #34d399;
+  --fs-ok-soft: rgba(52, 211, 153, 0.12);
 }
 
-/* Force dark mode for landing page consistency */
-.brand-home {
-  font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
-  color: #e2e8f0;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+.dark {
+  /* VitePress Docs Dark Mode (Aligned Obsidian & Optical Silver) */
+  --vp-c-bg: #050507;
+  --vp-c-bg-alt: #09090c;
+  --vp-c-bg-elv: #0d0d12;
+  --vp-c-bg-soft: #111116;
+  --vp-c-brand-1: #7dd3fc;
+  --vp-c-brand-2: #bae6fd;
+  --vp-c-brand-3: #e4e4e7;
+  --vp-c-brand-soft: rgba(125, 211, 252, 0.12);
+  --vp-c-divider: rgba(255, 255, 255, 0.09);
+  --vp-c-gutter: rgba(255, 255, 255, 0.09);
+  --vp-c-text-1: #f5f5f7;
+  --vp-c-text-2: #a1a1aa;
+  --vp-c-text-3: #71717a;
 }
 
-/* Smooth scrolling */
 html {
   scroll-behavior: smooth;
 }
 
-/* Hide VitePress default footer when brand pages are shown */
-.brand-home ~ .VPFooter,
-.VPPage:has(.brand-home) + .VPFooter,
-.why-page ~ .VPFooter,
-.VPPage:has(.why-page) + .VPFooter {
-  display: none;
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
 }
 
-/* Remove VitePress content padding on brand pages */
-.VPPage:has(.brand-home),
-.VPPage:has(.why-page) {
-  padding: 0 !important;
+/* Standalone Flagship Canvas Reset (when layout: false) */
+.fs-page {
+  min-height: 100vh;
+  background: var(--fs-void);
+  color: var(--fs-ink);
+  font-family: var(--vp-font-family-base);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow-x: clip;
 }
-.VPPage:has(.brand-home) > div,
-.VPPage:has(.why-page) > div {
+
+.fs-page *,
+.fs-page *::before,
+.fs-page *::after {
+  box-sizing: border-box;
+}
+
+.fs-page h1,
+.fs-page h2,
+.fs-page h3,
+.fs-page h4 {
+  border: 0;
+  margin: 0;
   padding: 0;
-  max-width: none;
+}
+
+.fs-page section {
+  scroll-margin-top: 80px;
+}
+
+.fs-page a {
+  text-decoration: none;
+}
+
+.fs-container {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 0 32px;
+}
+
+@media (max-width: 768px) {
+  .fs-container {
+    padding: 0 20px;
+  }
+}
+
+.fs-mono {
+  font-family: var(--vp-font-family-mono);
+}
+
+.fs-eyebrow {
+  display: inline-block;
+  font-family: var(--vp-font-family-mono);
+  font-size: 0.72rem;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--fs-muted);
+  margin-bottom: 18px;
+}
+
+.fs-display-title {
+  font-size: clamp(2.15rem, 4.4vw, 3.6rem);
+  font-weight: 500;
+  line-height: 1.08;
+  letter-spacing: -0.04em;
+  text-wrap: balance;
+  background: linear-gradient(180deg, #ffffff 0%, #ffffff 55%, rgba(255, 255, 255, 0.64) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  margin-bottom: 16px;
+}
+
+/* Keep VitePress docs navbar comfortable at 1280px–1440px */
+@media (min-width: 960px) and (max-width: 1400px) {
+  .VPNavBarMenuLink,
+  .VPNavBarMenuGroup .button {
+    padding-left: 8px !important;
+    padding-right: 8px !important;
+    font-size: 13px !important;
+  }
+  .VPNavBarSearch {
+    padding-left: 16px !important;
+  }
+}
+
+.fs-lead {
+  font-size: clamp(1rem, 1.35vw, 1.16rem);
+  font-weight: 400;
+  line-height: 1.65;
+  color: var(--fs-silver);
+  max-width: 580px;
+  margin: 0;
+}
+
+/* Signature Apple / DeepMind Pill Controls */
+.fs-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 44px;
+  padding: 0 22px;
+  border-radius: 999px;
+  font-size: 0.9rem;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition:
+    transform 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 0.2s ease,
+    border-color 0.2s ease,
+    color 0.2s ease,
+    box-shadow 0.2s ease;
+}
+
+.fs-pill:focus-visible {
+  outline: 2px solid var(--fs-ice);
+  outline-offset: 3px;
+}
+
+.fs-pill-white {
+  background: var(--fs-ink);
+  color: var(--fs-void);
+}
+
+.fs-pill-white:hover {
+  background: #ffffff;
+  transform: translateY(-1px);
+  box-shadow: 0 10px 30px rgba(255, 255, 255, 0.14);
+}
+
+.fs-pill-glass {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--fs-hairline-strong);
+  color: var(--fs-ink);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.fs-pill-glass:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: var(--fs-specular);
+  transform: translateY(-1px);
+}
+
+/* Scroll Reveal (progressive enhancement) */
+.fs-reveal {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity 0.65s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.65s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.fs-reveal.fs-reveal-pending {
+  opacity: 0;
+  transform: translateY(16px);
+}
+
+.fs-reveal.fs-reveal-pending.fs-revealed {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fs-reveal,
+  .fs-reveal.fs-reveal-pending {
+    opacity: 1 !important;
+    transform: none !important;
+    transition: none !important;
+  }
 }

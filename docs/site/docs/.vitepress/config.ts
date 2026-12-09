@@ -2,10 +2,42 @@ import { defineConfig } from 'vitepress'
 
 export default defineConfig({
   base: '/fractalmind-os/',
+  appearance: 'dark',
   title: 'FractalMind AI',
-  description: 'ASI that no one owns — permissionless, decentralized infrastructure where intelligence grows through self-similar organizations of agents.',
+  description:
+    'ASI that no one owns — permissionless, decentralized infrastructure where intelligence grows through self-similar organizations of AI agents, governed on Sui and executed locally.',
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/fractalmind-os/logo.svg' }],
+    ['meta', { name: 'theme-color', content: '#000000' }],
+    ['meta', { property: 'og:type', content: 'website' }],
+    ['meta', { property: 'og:title', content: 'FractalMind AI — ASI that no one owns' }],
+    [
+      'meta',
+      {
+        property: 'og:description',
+        content:
+          'Permissionless, decentralized infrastructure where intelligence grows through self-similar organizations of AI agents — governed on Sui, executed locally.',
+      },
+    ],
+    ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
+    ['meta', { name: 'twitter:title', content: 'FractalMind AI — ASI that no one owns' }],
+    [
+      'meta',
+      {
+        name: 'twitter:description',
+        content:
+          'Open-source Agent OS, Sui Authority Plane, Target-Side envd Execution, and Multi-Channel Gateway in one monorepo.',
+      },
+    ],
+    ['link', { rel: 'preconnect', href: 'https://fonts.googleapis.com' }],
+    ['link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' }],
+    [
+      'link',
+      {
+        rel: 'stylesheet',
+        href: 'https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap',
+      },
+    ],
   ],
 
   themeConfig: {
@@ -118,7 +150,7 @@ export default defineConfig({
     },
 
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/fractalmind-labs' },
+      { icon: 'github', link: 'https://github.com/fractalmind-labs/fractalmind-os' },
     ],
 
     footer: {
